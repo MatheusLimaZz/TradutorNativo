@@ -223,8 +223,13 @@ class BookTranslatorTests(unittest.TestCase):
         out_pdf = os.path.join(self.tmpdir, "sample_pt.pdf")
         create_sample_pdf(in_pdf)
 
-        translate_pdf(in_pdf, out_pdf, self.translator, bilingual=False)
+        cb_messages = []
+        def _cb(cur, tot, msg):
+            cb_messages.append(msg)
+
+        translate_pdf(in_pdf, out_pdf, self.translator, bilingual=False, progress_callback=_cb)
         self.assertTrue(os.path.exists(out_pdf))
+        self.assertIn("Salvando arquivo PDF final...", cb_messages)
 
         doc = fitz.open(out_pdf)
         page = doc[0]

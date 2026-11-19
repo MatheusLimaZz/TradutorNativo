@@ -352,6 +352,7 @@ def translate_pdf(
                     page.insert_htmlbox(expanded, html_str, css=css)
 
         if progress_callback:
+            total_blocks = max(1, sum(len(u.texts) for u in units))
             progress_callback(total_blocks, total_blocks, "Salvando arquivo PDF final...")
 
         doc.save(output_path, garbage=3, deflate=True)

@@ -326,5 +326,48 @@ Todas as 4 fases planejadas no [PLANO_EXECUCAO.md](PLANO_EXECUCAO.md) foram inte
 - **Fase 1 (Ganhos Rápidos):** ✅ Concluída (OpenAICompatibleTranslator, cofre seguro via Windows Credential Vault, prévia de 1 parágrafo, pós-processamento editorial PT-BR com travessões, proteção de nomes `⟦ZQX{n}⟧` e backoff adaptativo 429 no Google).
 - **Fase 2 (Qualidade):** ✅ Concluída (Analisador estatístico < 2s, classificação com IA, painel visual de termos, glossários por série, contexto deslizante entre lotes, QA automático com botão de retradução pontual, motor híbrido Google + Revisão IA).
 - **Fase 3 (UX ao Vivo):** ✅ Concluída (CacheOnlyTranslator, exportação parcial instantânea, Leitor ao Vivo em duas abas, edição manual protegida `manual=1`, marcadores compactos `[[N]]` com streaming SSE, buffer desacoplado com timer de 100ms e limite de 5.000 linhas).
-- **Suíte de Testes:** 29 testes passando em ~3,1 segundos (100% de sucesso).
+- **Suíte de Testes:** 31 testes passando em ~4 segundos (100% de sucesso).
 - **Executável Final:** Compilado e verificado em `dist\TradutorNativo\TradutorNativo.exe`.
+
+---
+
+## 10. Histórico de Correções Críticas, Estabilização e Auditoria de Execução
+
+Esta seção registra em detalhes os erros identificados durante a utilização real do aplicativo, suas causas raízes, as decisões de engenharia tomadas e as soluções implementadas para referência futura de outros modelos ou desenvolvedores.
+
+### 10.1. Correção de `NameError: name 'os' is not defined` no Glossário (`glossary.py`)
+- **Sintoma:** Ao clicar no botão **"Iniciar Tradução"** na interface gráfica nativa, nada acontecia (o botão parecia inoperante) com qualquer motor de tradução selecionado.
+- **Causa Raiz:** O método `_start_translation()` na interface executava `active_glossary = load_book_glossary(book_hash)`. Dentro de `glossary.py`, as funções `get_book_glossary_path` e `load_book_glossary` utilizavam `os.path.exists` e `os.path.join`, porém faltava a importação `import os` e `import sys` no escopo do módulo. No loop de eventos do Qt/PySide6, exceções lançadas dentro de slots de clique sem tratamento explícito são engolidas silenciosamente, abortando a função antes da inicialização do `TranslationWorker`.
+- **Solução Implementada:**
+  1. Adicionadas as importações `import os` e `import sys` no topo de [glossary.py](glossary.py).
+  2. Implementado bloco defensivo `try ... except Exception as exc` em `MainWindow._start_translation()` em [native_app.py](native_app.py) que reabilita o botão, exibe um `QMessageBox.critical` explicativo e registra a falha na caixa de logs da tela.
+  3. Adicionado o teste `test_book_glossary_persistence` e `test_native_app_start_translation_flow` na suíte de testes.
+
+### 10.2. Correção de `NameError: name 'total_blocks' is not defined` no Processamento de PDF (`pdf_processor.py`)
+- **Sintoma:** A tradução de arquivos PDF completava 100% da etapa de extração e tradução, mas ao atingir a mensagem `[16:10:15] Reescrevendo páginas do PDF...`, abortava com `ERRO: name 'total_blocks' is not defined`, sem salvar o arquivo final.
+- **Causa Raiz:** Na linha 355 de [pdf_processor.py](pdf_processor.py), a chamada de notificação de progresso final executava:
+  ```python
+  if progress_callback:
+      progress_callback(total_blocks, total_blocks, "Salvando arquivo PDF final...")
+  ```
+  A variável `total_blocks` não havia sido declarada previamente dentro do escopo de `translate_pdf`. O teste unitário anterior não capturou o bug porque não passava uma função de `progress_callback`.
+- **Solução Implementada:**
+  1. A contagem total foi formalizada como `total_blocks = max(1, sum(len(u.texts) for u in units))`.
+  2. O teste unitário `test_pdf_translation_preserves_graphics_and_accents` em [test_pipeline.py](test_pipeline.py) foi atualizado para fornecer obrigatoriamente um `progress_callback` e validar a recepção da mensagem `"Salvando arquivo PDF final..."`.
+
+### 10.3. Compatibilidade e Estabilização com Google AI Studio / Gemini API (`translator_engine.py`)
+- **Sintoma:** Ao selecionar motores em nuvem com o Google Gemini Flash, a tradução parecia "não sair do canto" ou ficava indefinidamente travada no bloco 0.
+- **Causa Raiz:** Foram descobertos três fatores combinados:
+  1. *Normalização incorreta da URL base:* O método `_normalize_v1_url` forçava a inclusão de `/v1` no final da URL. O endpoint oficial do Google AI Studio para OpenAI (`https://generativelanguage.googleapis.com/v1beta/openai`) não aceita `/v1`, resultando em `HTTP 404 Not Found`.
+  2. *Prefixo `models/` nos identificadores:* Ao consultar a lista de modelos da API (`/models`), o Google retorna nomes como `models/gemini-2.5-flash`. Porém, ao enviar a requisição de chat para `chat/completions`, o Google exige o identificador limpo `gemini-2.5-flash`.
+  3. *Retentativas infinitas em erros fatais do cliente:* Quando a API devolvia `HTTP 404` (modelo/rota inexistente) ou `WinError 10061` (conexão recusada caso o usuário estivesse selecionando perfil local fechado), o conector tentava 4 vezes por requisição e, em seguida, caía no fallback de tradução individual de cada parágrafo, multiplicando as tentativas por 16 segmentos (192 chamadas com sleep).
+- **Solução Implementada:**
+  1. *Preservação de endpoints `/openai`:* `_normalize_v1_url` verifica se a URL termina com `/openai` ou `/v1` e preserva a raiz intacta.
+  2. *Sanitização de Modelos:* Em `OpenAICompatibleTranslator.__init__` e `list_models()`, qualquer prefixo `models/` é automaticamente removido via `.removeprefix("models/")`.
+  3. *Falha Rápida (Fail-Fast):* Erros HTTP de cliente (400, 401, 403, 404) e `requests.exceptions.ConnectionError` lançam `RuntimeError` imediatamente, cancelando retentativas inúteis e informando o usuário com clareza.
+
+### 10.4. Transmissão de Diagnósticos e Logs ao Vivo para a Interface Gráfica
+- **Problema:** Mensagens de aviso da API (como avisos de rate limit `HTTP 429`, backoff, conexões recusadas e substituições de termos) eram gravadas apenas no arquivo `translator.log` no disco, deixando a caixa de log da janela gráfica estática.
+- **Solução Implementada:**
+  - Criado o mecanismo `register_log_listener(callback)` e `unregister_log_listener(callback)` no [translator_engine.py](translator_engine.py).
+  - O `TranslationWorker` em [native_app.py](native_app.py) registra seu método `_emit_log` durante o ciclo de vida da thread. Toda mensagem diagnóstica gerada pelo motor passa a ser imediatamente canalizada para o buffer de UI e renderizada no painel de logs do aplicativo.
