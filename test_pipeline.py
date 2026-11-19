@@ -32,6 +32,7 @@ from translator_engine import (
     OllamaTranslator,
     OpenAICompatibleTranslator,
     TranslationCache,
+    build_translator,
 )
 
 
@@ -298,6 +299,19 @@ class BookTranslatorTests(unittest.TestCase):
         self.assertEqual(captured["url"], "http://localhost:1234/v1/chat/completions")
         self.assertEqual(captured["json"]["model"], "qwen2.5-7b-instruct")
         self.assertEqual(out, ["Olá LM Studio."])
+
+    def test_build_translator_all_engines_accept_editorial_ptbr(self) -> None:
+        """Verify build_translator successfully instantiates all engines with editorial_ptbr=True without unexpected keyword argument."""
+        engines = ["google", "ollama", "lmstudio", "openai_compat", "hybrid"]
+        for eng in engines:
+            t = build_translator(
+                engine=eng,
+                source_lang="en",
+                target_lang="pt",
+                cache=self.cache,
+                editorial_ptbr=True,
+            )
+            self.assertTrue(t.editorial_ptbr)
 
     def test_google_skips_caching_untranslated_fallback(self) -> None:
         gt = GoogleBatchTranslator(source_lang="en", target_lang="pt", cache=self.cache)

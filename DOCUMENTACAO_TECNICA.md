@@ -371,3 +371,11 @@ Esta seção registra em detalhes os erros identificados durante a utilização 
 - **Solução Implementada:**
   - Criado o mecanismo `register_log_listener(callback)` e `unregister_log_listener(callback)` no [translator_engine.py](translator_engine.py).
   - O `TranslationWorker` em [native_app.py](native_app.py) registra seu método `_emit_log` durante o ciclo de vida da thread. Toda mensagem diagnóstica gerada pelo motor passa a ser imediatamente canalizada para o buffer de UI e renderizada no painel de logs do aplicativo.
+
+### 10.5. Correção de `TypeError: OllamaTranslator.__init__() got an unexpected keyword argument 'editorial_ptbr'`
+- **Sintoma:** Ao iniciar uma tradução selecionando o motor `ollama` ou `lmstudio`, o processo falhava imediatamente aos 0 segundos com o erro `TypeError: ... got an unexpected keyword argument 'editorial_ptbr'`.
+- **Causa Raiz:** A fábrica `build_translator()` repassava `editorial_ptbr=editorial_ptbr` para todos os construtores de motor. No entanto, enquanto `BaseTranslator`, `OpenAICompatibleTranslator` e `HybridTranslator` possuíam esse argumento formalmente declarado, as subclasses `OllamaTranslator` e `LMStudioTranslator` sobrescreviam `__init__` sem aceitar `editorial_ptbr`.
+- **Solução Implementada:**
+  1. Adicionado o parâmetro opcional `editorial_ptbr: bool = False` nas assinaturas de `__init__` de `OllamaTranslator` e `LMStudioTranslator` em [translator_engine.py](translator_engine.py), repassando-o corretamente para `super().__init__(..., editorial_ptbr=editorial_ptbr)`.
+  2. Criado o teste unitário `test_build_translator_all_engines_accept_editorial_ptbr` em [test_pipeline.py](test_pipeline.py), que instancia programaticamente todos os 5 motores (`google`, `ollama`, `lmstudio`, `openai_compat`, `hybrid`) com `editorial_ptbr=True` para prevenir qualquer regressão de interface.
+  3. Suíte de testes expandida para 32 testes automatizados (100% aprovados).

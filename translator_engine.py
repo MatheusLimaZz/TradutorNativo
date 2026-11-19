@@ -493,8 +493,15 @@ class OllamaTranslator(BaseTranslator):
         glossary: str = "",
         cache: Optional[TranslationCache] = None,
         timeout: int = 180,
+        editorial_ptbr: bool = False,
     ) -> None:
-        super().__init__(source_lang=source_lang, target_lang=target_lang, glossary=glossary, cache=cache)
+        super().__init__(
+            source_lang=source_lang,
+            target_lang=target_lang,
+            glossary=glossary,
+            cache=cache,
+            editorial_ptbr=editorial_ptbr,
+        )
         self.model = model
         self.base_url = (base_url or self.DEFAULT_URL).rstrip("/")
         self.timeout = timeout
@@ -722,6 +729,7 @@ class LMStudioTranslator(OllamaTranslator):
         glossary: str = "",
         cache: Optional[TranslationCache] = None,
         timeout: int = 180,
+        editorial_ptbr: bool = False,
     ) -> None:
         super().__init__(
             model=model or "local-model",
@@ -731,6 +739,7 @@ class LMStudioTranslator(OllamaTranslator):
             glossary=glossary,
             cache=cache,
             timeout=timeout,
+            editorial_ptbr=editorial_ptbr,
         )
 
     @staticmethod
