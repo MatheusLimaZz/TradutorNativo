@@ -201,6 +201,7 @@ class BaseTranslator:
 
     engine_name = "base"
     preferred_group_size: int = 1
+    editorial_ptbr: bool = False
 
     def __init__(
         self,
@@ -208,9 +209,11 @@ class BaseTranslator:
         target_lang: str = "Português do Brasil",
         glossary: str | Glossary = "",
         cache: Optional[TranslationCache] = None,
+        editorial_ptbr: bool = False,
     ) -> None:
         self.source_lang = source_lang or "auto"
         self.target_lang = target_lang or "Português do Brasil"
+        self.editorial_ptbr = editorial_ptbr
         if isinstance(glossary, Glossary):
             self.glossary_obj = glossary
             self.glossary = glossary.to_text()
@@ -250,6 +253,18 @@ class BaseTranslator:
             return ""
         _lead, core, _trail = _split_outer_whitespace(raw_text)
         return self._cache_key(core)
+
+    def translate_preview(self, text: str) -> tuple[str, float, Optional[float]]:
+        """Translate a single snippet for preview without touching the SQLite cache."""
+        t0 = time.monotonic()
+        lead, core, trail = _split_outer_whitespace(text)
+        translated = self._translate_uncached([core])
+        t1 = time.monotonic()
+        latency_ms = (t1 - t0) * 1000.0
+        core_trans = translated[0] if translated else core
+        res = f"{lead}{core_trans}{trail}"
+        tps = getattr(self, "_last_preview_tps", None)
+        return res, latency_ms, tps
 
     def _translate_uncached(
         self,
@@ -364,7 +379,11 @@ class BaseTranslator:
         if progress_cb:
             progress_cb(total, total)
 
-        return [r if r is not None else texts[i] for i, r in enumerate(results)]
+        final_list = [r if r is not None else texts[i] for i, r in enumerate(results)]
+        if getattr(self, "editorial_ptbr", False):
+            from postprocess import apply_editorial_postprocess
+            final_list = [apply_editorial_postprocess(t, enable_dialogue_dash=True) for t in final_list]
+        return final_list
 
 
 class OllamaTranslator(BaseTranslator):
@@ -930,6 +949,37 @@ class GoogleBatchTranslator(BaseTranslator):
     MAX_WORKERS = 4
     DELIMITER = "\n[[[987]]]\n"
 
+    _consecutive_429: int = 0
+    _last_429_ts: float = 0.0
+    _rate_lock = threading.Lock()
+
+    @classmethod
+    def _record_429(cls) -> None:
+        with cls._rate_lock:
+            cls._consecutive_429 += 1
+            cls._last_429_ts = time.monotonic()
+            count = cls._consecutive_429
+        if count >= 3:
+            delay = min(40.0, 10.0 * (2 ** min(count - 3, 2)))
+            _log_event(f"[google] {count} erros 429 consecutivos. Reduzindo concorrência para 1 e aguardando {delay:.1f}s...")
+            time.sleep(delay)
+
+    @classmethod
+    def _record_success(cls) -> None:
+        with cls._rate_lock:
+            if cls._consecutive_429 > 0 and (time.monotonic() - cls._last_429_ts > 60):
+                cls._consecutive_429 = 0
+
+    @classmethod
+    def _current_workers(cls) -> int:
+        with cls._rate_lock:
+            if cls._consecutive_429 >= 3:
+                if time.monotonic() - cls._last_429_ts > 300:  # 5 min reset
+                    cls._consecutive_429 = 0
+                    return cls.MAX_WORKERS
+                return 1
+            return cls.MAX_WORKERS
+
     LANG_MAP = {
         "auto": "auto",
         "automático": "auto",
@@ -968,14 +1018,47 @@ class GoogleBatchTranslator(BaseTranslator):
         "ru": "ru",
     }
 
+    def _protect_keep_terms(self, text: str, keep_entries: list[GlossaryEntry]) -> tuple[str, dict[int, str]]:
+        """Protect strategy='keep' terms with ⟦ZQX{idx}⟧ tokens.
+
+        Candidate probe selected ⟦ZQX{n}⟧ (Unicode white square brackets) as it
+        reliably survives Google Translate unaltered without being stripped or translated.
+        """
+        token_map: dict[int, str] = {}
+        for idx, entry in enumerate(keep_entries):
+            pattern = re.compile(r"\b" + re.escape(entry.source) + r"\b", re.IGNORECASE)
+            if pattern.search(text):
+                token = f"⟦ZQX{idx}⟧"
+                text = pattern.sub(token, text)
+                token_map[idx] = entry.source
+        return text, token_map
+
+    def _restore_keep_tokens(self, text: str, token_map: dict[int, str]) -> tuple[str, bool]:
+        """Restore tokens using tolerant regex. Returns (restored_text, all_found)."""
+        all_ok = True
+        for idx, orig_term in token_map.items():
+            pattern = re.compile(r"⟦\s*ZQX\s*" + str(idx) + r"\s*⟧", re.IGNORECASE)
+            if pattern.search(text):
+                text = pattern.sub(orig_term, text)
+            else:
+                all_ok = False
+        return text, all_ok
+
     def __init__(
         self,
         source_lang: str = "auto",
         target_lang: str = "pt-BR",
-        glossary: str = "",
+        glossary: str | Glossary = "",
         cache: Optional[TranslationCache] = None,
+        editorial_ptbr: bool = False,
     ) -> None:
-        super().__init__(source_lang=source_lang, target_lang=target_lang, glossary=glossary, cache=cache)
+        super().__init__(
+            source_lang=source_lang,
+            target_lang=target_lang,
+            glossary=glossary,
+            cache=cache,
+            editorial_ptbr=editorial_ptbr,
+        )
         self.src_code = self._normalize_lang(source_lang, default="auto")
         self.tgt_code = self._normalize_lang(target_lang, default="pt")
         self._thread_local = threading.local()
@@ -1046,6 +1129,8 @@ class GoogleBatchTranslator(BaseTranslator):
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
             timeout=15,
         )
+        if resp.status_code == 429:
+            self._record_429()
         resp.raise_for_status()
         for line in resp.text.splitlines():
             if "MkEWBc" not in line:
@@ -1071,6 +1156,8 @@ class GoogleBatchTranslator(BaseTranslator):
             data={"q": payload},
             timeout=15,
         )
+        if resp.status_code == 429:
+            self._record_429()
         resp.raise_for_status()
         data = resp.json()
         chunks = data[0] if isinstance(data, list) and data else []
@@ -1090,7 +1177,14 @@ class GoogleBatchTranslator(BaseTranslator):
             try:
                 translated = fn()
                 if translated:
+                    self._record_success()
                     return translated
+            except requests.HTTPError as exc:
+                if exc.response is not None and exc.response.status_code == 429:
+                    self._record_429()
+                _log_event(f"[google:{name}] tentativa {attempt + 1}/4 falhou ({exc.__class__.__name__}: {exc})")
+                if attempt < len(transports) - 1:
+                    time.sleep(1.2 * (attempt + 1))
             except Exception as exc:
                 _log_event(f"[google:{name}] tentativa {attempt + 1}/4 falhou ({exc.__class__.__name__}: {exc})")
                 if attempt < len(transports) - 1:
@@ -1102,26 +1196,80 @@ class GoogleBatchTranslator(BaseTranslator):
         self,
         group: list[str],
         cancel_check: Optional[Callable[[], bool]] = None,
+        allow_protection: bool = True,
     ) -> list[str]:
         if cancel_check and cancel_check():
             raise TranslationCancelled("Tradução cancelada pelo usuário.")
 
-        if len(group) == 1:
-            return [self._request_google(group[0])]
-
-        joined = self.DELIMITER.join(group)
-        translated = self._request_google(joined)
-        if translated == joined:
-            return list(group)
-
-        parts = re.split(r"\s*\[\[\[\s*987\s*\]\]\]\s*", translated)
-        if len(parts) == len(group):
-            return [p.strip() if p.strip() else orig for p, orig in zip(parts, group)]
-
-        mid = len(group) // 2
-        return self._translate_group(group[:mid], cancel_check=cancel_check) + self._translate_group(
-            group[mid:], cancel_check=cancel_check
+        # Identify glossary entries
+        keep_entries = (
+            [e for e in self.glossary_obj.entries if e.strategy == "keep"]
+            if (allow_protection and self.glossary_obj)
+            else []
         )
+        translate_entries = (
+            [e for e in self.glossary_obj.entries if e.strategy in ("translate", "adapt")]
+            if self.glossary_obj
+            else []
+        )
+
+        # Apply token protection to keep entries
+        protected_group: list[str] = []
+        token_maps: list[dict[int, str]] = []
+        for s in group:
+            if keep_entries:
+                p_text, t_map = self._protect_keep_terms(s, keep_entries)
+                protected_group.append(p_text)
+                token_maps.append(t_map)
+            else:
+                protected_group.append(s)
+                token_maps.append({})
+
+        if len(group) == 1:
+            raw_res = [self._request_google(protected_group[0])]
+        else:
+            joined = self.DELIMITER.join(protected_group)
+            translated = self._request_google(joined)
+            if translated == joined:
+                raw_res = list(protected_group)
+            else:
+                parts = re.split(r"\s*\[\[\[\s*987\s*\]\]\]\s*", translated)
+                if len(parts) == len(group):
+                    raw_res = [p.strip() if p.strip() else orig for p, orig in zip(parts, protected_group)]
+                else:
+                    mid = len(group) // 2
+                    return self._translate_group(
+                        group[:mid], cancel_check=cancel_check, allow_protection=allow_protection
+                    ) + self._translate_group(
+                        group[mid:], cancel_check=cancel_check, allow_protection=allow_protection
+                    )
+
+        # Restore keep tokens and handle lost tokens fallback
+        final_group: list[str] = []
+        for i, text in enumerate(raw_res):
+            t_map = token_maps[i]
+            orig_text = group[i]
+            if t_map:
+                restored, all_ok = self._restore_keep_tokens(text, t_map)
+                if all_ok:
+                    seg_res = restored
+                else:
+                    _log_event("[google:glossary] Token de proteção perdido no segmento. Retraduzindo sem proteção...")
+                    seg_res = self._request_google(orig_text)
+            else:
+                seg_res = text
+
+            # For translate entries: substitute if English source remains literal
+            for entry in translate_entries:
+                if re.search(r"\b" + re.escape(entry.source) + r"\b", seg_res, flags=re.IGNORECASE):
+                    seg_res = re.sub(
+                        r"\b" + re.escape(entry.source) + r"\b", entry.target, seg_res, flags=re.IGNORECASE
+                    )
+                    _log_event(f"[google:glossary] Termo literal '{entry.source}' substituído por '{entry.target}'.")
+
+            final_group.append(seg_res)
+
+        return final_group
 
     def _translate_uncached(
         self,
@@ -1153,7 +1301,8 @@ class GoogleBatchTranslator(BaseTranslator):
         done_items = 0
         total_items = len(items)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=self.MAX_WORKERS) as executor:
+        current_workers = self._current_workers()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=current_workers) as executor:
             future_to_idx = {
                 executor.submit(self._translate_group, batch, cancel_check): idx
                 for idx, batch in enumerate(batches)
@@ -1196,6 +1345,7 @@ def build_translator(
     openai_workers: int = 1,
     openai_cache_namespace: str = "openai",
     provider_profile: Any = None,
+    editorial_ptbr: bool = False,
 ) -> BaseTranslator:
     """Factory to instantiate the requested translator engine."""
     if provider_profile is not None:
@@ -1213,6 +1363,7 @@ def build_translator(
             target_lang=target_lang,
             glossary=glossary,
             cache=cache,
+            editorial_ptbr=editorial_ptbr,
         )
     if engine in ("openai_compat", "openai"):
         return OpenAICompatibleTranslator(
@@ -1226,6 +1377,7 @@ def build_translator(
             target_lang=target_lang,
             glossary=glossary,
             cache=cache,
+            editorial_ptbr=editorial_ptbr,
         )
     if engine == "ollama":
         return OllamaTranslator(
@@ -1235,6 +1387,7 @@ def build_translator(
             target_lang=target_lang,
             glossary=glossary,
             cache=cache,
+            editorial_ptbr=editorial_ptbr,
         )
     if engine == "lmstudio":
         return LMStudioTranslator(
@@ -1244,6 +1397,7 @@ def build_translator(
             target_lang=target_lang,
             glossary=glossary,
             cache=cache,
+            editorial_ptbr=editorial_ptbr,
         )
     if engine == "google":
         return GoogleBatchTranslator(
@@ -1251,5 +1405,6 @@ def build_translator(
             target_lang=target_lang,
             glossary=glossary,
             cache=cache,
+            editorial_ptbr=editorial_ptbr,
         )
     raise ValueError(f"Motor de tradução desconhecido: {engine}")

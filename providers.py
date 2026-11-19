@@ -166,3 +166,9 @@ def get_profile_by_id(profile_id: str) -> Optional[ProviderProfile]:
         if p.id == profile_id:
             return p
     return None
+
+
+def reset_default_profiles() -> list[ProviderProfile]:
+    """Reset providers.json to DEFAULT_PROFILES and return them."""
+    save_profiles(DEFAULT_PROFILES)
+    return load_profiles()

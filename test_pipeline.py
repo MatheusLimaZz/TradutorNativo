@@ -655,6 +655,203 @@ class BookTranslatorTests(unittest.TestCase):
         self.assertIn("Hello in chapter four.", c4_out)
         self.assertNotIn("Olá in chapter four.", c4_out)
 
+    def test_openai_compatible_translator_and_profiles(self) -> None:
+        """OpenAICompatibleTranslator correctly formats payload, headers, retries 429, and preserves order with workers."""
+        from translator_engine import OpenAICompatibleTranslator
+        from providers import ProviderProfile
+
+        profile = ProviderProfile(
+            id="groq-test",
+            name="Groq Test",
+            base_url="https://api.groq.com/openai/v1",
+            model="llama-3.3-70b-versatile",
+            temperature=0.1,
+            workers=4,
+            cache_namespace="groq",
+        )
+        profile.set_api_key("gsk_test_key_123")
+
+        tr = OpenAICompatibleTranslator(
+            base_url=profile.base_url,
+            api_key=profile.get_api_key(),
+            model=profile.model,
+            temperature=profile.temperature,
+            workers=profile.workers,
+            cache_namespace=profile.cache_namespace,
+            cache=self.cache,
+        )
+
+        captured_requests = []
+        retry_counts = [0]
+
+        class FakeResponse:
+            def __init__(self, status_code, data, headers=None):
+                self.status_code = status_code
+                self._data = data
+                self.headers = headers or {}
+
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    import requests
+                    err = requests.HTTPError(f"HTTP {self.status_code}")
+                    err.response = self
+                    raise err
+
+            def json(self):
+                return self._data
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            captured_requests.append({"url": url, "headers": headers, "json": json})
+            # Simulate 1 rate-limit retry on first call
+            if retry_counts[0] == 0:
+                retry_counts[0] += 1
+                return FakeResponse(429, {}, headers={"Retry-After": "0.01"})
+
+            # Parse requested seg ids
+            content = json["messages"][1]["content"]
+            import re
+            matches = re.findall(r'<seg\s+id=[\"\']?(\d+)[\"\']?>([\s\S]*?)</seg>', content)
+            resp_segs = "".join(f'<seg id="{m[0]}">Traduzido {m[1]}</seg>' for m in matches)
+            return FakeResponse(200, {
+                "choices": [{"message": {"content": resp_segs}}],
+                "usage": {"completion_tokens": 42},
+            })
+
+        with patch("translator_engine.requests.post", side_effect=fake_post), patch("time.sleep"):
+            items = [f"Item number {i}" for i in range(20)]
+            translated = tr.translate_batch(items)
+
+        self.assertEqual(len(translated), 20)
+        for i in range(20):
+            self.assertEqual(translated[i], f"Traduzido Item number {i}")
+
+        # Check payload and headers of requests
+        self.assertGreater(len(captured_requests), 0)
+        first_req = captured_requests[0]
+        self.assertEqual(first_req["url"], "https://api.groq.com/openai/v1/chat/completions")
+        self.assertEqual(first_req["headers"]["Authorization"], "Bearer gsk_test_key_123")
+        self.assertEqual(first_req["json"]["model"], "llama-3.3-70b-versatile")
+        self.assertEqual(first_req["json"]["temperature"], 0.1)
+
+    def test_translate_preview_does_not_cache(self) -> None:
+        """translate_preview returns translation, latency, and tps without writing to cache."""
+        from translator_engine import OpenAICompatibleTranslator
+
+        tr = OpenAICompatibleTranslator(
+            base_url="http://localhost:11434/v1",
+            model="test-preview-model",
+            cache=self.cache,
+        )
+
+        class FakeResponse:
+            status_code = 200
+            def raise_for_status(self): pass
+            def json(self):
+                return {
+                    "choices": [{"message": {"content": "Parágrafo traduzido para teste."}}],
+                    "usage": {"completion_tokens": 15},
+                }
+
+        initial_count = self.cache.count()
+        with patch("translator_engine.requests.post", return_value=FakeResponse()):
+            res, latency_ms, tps = tr.translate_preview("Paragraph to preview.")
+
+        self.assertEqual(res, "Parágrafo traduzido para teste.")
+        self.assertGreaterEqual(latency_ms, 0.0)
+        self.assertEqual(self.cache.count(), initial_count, "Preview must NOT write to cache")
+
+    def test_editorial_postprocess(self) -> None:
+        """Verify Brazilian editorial post-processing rules and safety constraints."""
+        from postprocess import (
+            apply_editorial_postprocess,
+            normalize_ellipsis,
+            normalize_spaces,
+            quotes_to_em_dash,
+        )
+
+        # 1. Ellipsis
+        self.assertEqual(normalize_ellipsis("E então... acabou."), "E então… acabou.")
+        self.assertEqual(normalize_ellipsis("E então..... acabou."), "E então..... acabou.")
+
+        # 2. Spaces
+        self.assertEqual(normalize_spaces("Palavra  com   muitos    espaços ."), "Palavra com muitos espaços.")
+        self.assertEqual(normalize_spaces("Texto ( com espaço ) e vírgula , aqui ."), "Texto (com espaço) e vírgula, aqui.")
+
+        # 3. Dialogue dashes
+        # Valid cases:
+        self.assertEqual(quotes_to_em_dash('“Fala.”'), "— Fala.")
+        self.assertEqual(quotes_to_em_dash('“Fala,” disse ele.'), "— Fala — disse ele.")
+        self.assertEqual(quotes_to_em_dash('“Fala,” disse ele. “Mais fala.”'), "— Fala — disse ele. — Mais fala.")
+        self.assertEqual(quotes_to_em_dash('“Fala?” perguntou ela.'), "— Fala? — perguntou ela.")
+
+        # Negative cases (should not alter):
+        # Paragraph does not start with quote
+        self.assertEqual(quotes_to_em_dash('Ele disse: “não”.'), 'Ele disse: “não”.')
+        # Odd number of quotes
+        self.assertEqual(quotes_to_em_dash('“Fala sem fechar.'), '“Fala sem fechar.')
+        # Inline tags inside quotes
+        self.assertEqual(quotes_to_em_dash('“Fala com <t0>tag</t0> aqui.”'), '“Fala com <t0>tag</t0> aqui.”')
+
+        # Full pipeline
+        raw = '  “Espere...   não vá !” disse ele .  '
+        expected = '  — Espere… não vá! — disse ele.  '
+        self.assertEqual(apply_editorial_postprocess(raw, enable_dialogue_dash=True), expected)
+
+    def test_google_protected_tokens_and_glossary(self) -> None:
+        """GoogleBatchTranslator protects keep tokens, restores them, falls back on loss, and substitutes translate terms."""
+        glossary = Glossary.parse_text(
+            "Li Ximing = (manter)\n"
+            "Golden Tang Gate = Portão Tang Dourado\n"
+        )
+        gt = GoogleBatchTranslator(source_lang="en", target_lang="pt", glossary=glossary, cache=self.cache)
+
+        # 1. Success case: token survives
+        seen_payloads = []
+        def fake_google_success(payload):
+            seen_payloads.append(payload)
+            # Simulated translation preserving ⟦ZQX0⟧ and keeping Golden Tang Gate untranslated
+            return payload.replace("walked silently.", "caminhou em silêncio.")
+
+        with patch.object(gt, "_request_google", side_effect=fake_google_success):
+            out = gt.translate_batch(["Li Ximing visited the Golden Tang Gate."])
+
+        # Token ⟦ZQX0⟧ should have been sent instead of Li Ximing
+        self.assertTrue(any("⟦ZQX0⟧" in p for p in seen_payloads))
+        # Result should restore Li Ximing and substitute Golden Tang Gate -> Portão Tang Dourado
+        self.assertEqual(out[0], "Li Ximing visited the Portão Tang Dourado.")
+
+        # 2. Fallback case: token is lost/dropped by Google
+        def fake_google_drops_token(payload):
+            if "⟦ZQX0⟧" in payload:
+                # Deliberately drop token
+                return "caminhou em silêncio."
+            # Fallback retranslation without token
+            return "Li Ximing caminhou em silêncio sem token."
+
+        with patch.object(gt, "_request_google", side_effect=fake_google_drops_token):
+            out_fallback = gt.translate_batch(["Li Ximing walked silently."])
+
+        self.assertEqual(out_fallback[0], "Li Ximing caminhou em silêncio sem token.")
+
+    def test_google_adaptive_backoff_429(self) -> None:
+        """Three consecutive 429 errors reduce worker count to 1 and trigger backoff delay."""
+        gt = GoogleBatchTranslator(source_lang="en", target_lang="pt", cache=self.cache)
+        GoogleBatchTranslator._consecutive_429 = 0
+
+        self.assertEqual(gt._current_workers(), 4)
+
+        sleep_calls = []
+        with patch("time.sleep", side_effect=sleep_calls.append):
+            gt._record_429()
+            gt._record_429()
+            self.assertEqual(gt._current_workers(), 4)
+            gt._record_429()  # 3rd 429
+            self.assertEqual(gt._current_workers(), 1)
+            self.assertTrue(any(s >= 10.0 for s in sleep_calls))
+
+        # Reset
+        GoogleBatchTranslator._consecutive_429 = 0
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -326,11 +326,11 @@ Ao final de **cada fase**:
 | T0.2 Glossário estruturado + chave relevante | ✅ |
 | T0.3 Job por livro + capítulos em ordem | ✅ |
 | T0.4 Seletor de intervalo | ✅ |
-| T1.1 OpenAICompatibleTranslator + perfis | ⬜ |
-| T1.2 Testar 1 parágrafo | ⬜ |
-| T1.3 Pós-processamento editorial | ⬜ |
-| T1.4 Google: nomes protegidos | ⬜ |
-| T1.5 Google: backoff 429 | ⬜ |
+| T1.1 OpenAICompatibleTranslator + perfis | ✅ |
+| T1.2 Testar 1 parágrafo | ✅ |
+| T1.3 Pós-processamento editorial | ✅ |
+| T1.4 Google: nomes protegidos | ✅ |
+| T1.5 Google: backoff 429 | ✅ |
 | T2.1 book_analyzer | ⬜ |
 | T2.2 Classificação por IA | ⬜ |
 | T2.3 Painel de glossário | ⬜ |

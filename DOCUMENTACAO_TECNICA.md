@@ -164,6 +164,11 @@ Comando para rodar:
 15. `test_ollama_batch_parsing_and_fallback`: Valida parsing de blocos `<seg id="N">` no Ollama.
 16. `test_pdf_translation_preserves_graphics_and_accents`: Valida integridade vetorial e textual em PDF.
 17. `test_restore_inline_tags_preserves_dropped_outer_anchor`: Valida preservação de tags inline HTML `<tN>`.
+18. `test_openai_compatible_translator_and_profiles`: Valida payload OpenAI `/v1`, extração de `<seg id="N">`, retentativa automática em HTTP 429, cabeçalho de autenticação Bearer e preservação de ordem em execução multithread.
+19. `test_translate_preview_does_not_cache`: Valida tradução isolada para prévia sem alterar contagem de registros do cache SQLite.
+20. `test_editorial_postprocess`: Valida reticências tipográficas `…`, normalização de espaços, travessões de diálogo estilo PT-BR e condições de segurança negativas (não alterar citações internas, aspas desbalanceadas ou tags `<tN>`).
+21. `test_google_protected_tokens_and_glossary`: Valida substituição de termos `keep` por tokens `⟦ZQX{idx}⟧`, restauração tolerante a espaços do Google, fallback automático de retradução quando token é perdido e pós-substituição de termos literais para estratégia `translate`.
+22. `test_google_adaptive_backoff_429`: Valida detecção de 3 erros 429 consecutivos, redução automática de workers para 1 e aplicação de retardo exponencial.
 
 ### 5.3. Validação do Executável Portável
 Para compilar e gerar a pasta portável:
@@ -174,11 +179,45 @@ Saída verificada em: `dist\TradutorNativo\TradutorNativo.exe` (executável gera
 
 ---
 
-## 6. Próximos Passos Sugeridos para os Próximos Modelos/Desenvolvedores
+## 6. Fase 1 (Ganhos Rápidos) — Detalhamento e Decisões de Arquitetura
+
+### 6.1. Provedores OpenAI-Compatíveis e Keyring Seguro (`providers.py`)
+- **Separação de Chaves e Configuração:** Configurações de perfis são persistidas em `providers.json`, porém **nenhuma chave de API é gravada em texto plano**.
+- **Windows Credential Vault:** As chaves são armazenadas no gerenciador seguro de credenciais do Windows via biblioteca `keyring` sob o serviço `"TradutorNativo"` e chave `"profile_{id}"`.
+- **Perfis Padrão:** Pré-configurados com Ollama Local (`:11434`), LM Studio (`:1234`), Google Gemini Flash, Groq Cloud, OpenRouter e Perfil Customizável.
+- **Auto-descoberta Local:** Em paralelo (timeout de 250ms), o `StatusWorker` verifica portas `:11434`, `:1234`, `:8080`, `:1337` e atualiza a badge de status da UI com as portas ativas.
+
+### 6.2. Botão "Testar 1 Parágrafo (Preview)" (`native_app.py`)
+- Permite avaliar a resposta, latência (ms) e velocidade estimada (tokens/s) de qualquer motor/provedor antes de iniciar o livro completo.
+- Extrai o primeiro parágrafo com $\ge 200$ caracteres do arquivo carregado.
+- Executa em `QThread` (`PreviewWorker`) sem bloquear a UI e **garante que nenhuma entrada é gravada no banco SQLite (`cache.db`)**.
+
+### 6.3. Pós-processamento Editorial PT-BR (`postprocess.py`)
+- **Reticências:** Converte `...` em `…` preservando sequências maiores (como `....`).
+- **Espaçamento:** Remove espaços antes de pontuações (` , . ; : ! ? … `) e após parênteses/aspas de abertura.
+- **Travessão de Diálogo:** Converte aspas iniciais `“Fala,” disse ele.` para o padrão editorial brasileiro: `— Fala — disse ele.`.
+- **Garantias de Segurança:** Não atua quando o parágrafo possui número ímpar de aspas, citações internas na narração ou tags inline `<tN>` encapsuladas pelas aspas. Ativado opcionalmente via checkbox na interface.
+
+### 6.4. Nomes Protegidos e Glossário no Google Translate (`GoogleBatchTranslator`)
+- **Token Neutro `⟦ZQX{n}⟧`:** Escolhido empiricamente (script `scripts/probe_google_tokens.py`) por usar colchetes matemáticos brancos unicode que o Google Translate não traduz nem remove.
+- **Restauração Tolerante:** Expressão regular flexível lida com espaços inseridos pelo Google (ex.: `⟦ ZQX0 ⟧`).
+- **Fallback Automático:** Caso o Google descarte o token, o segmento afetado é imediatamente retraduzido no modo original sem proteção, evitando corrupções no texto final.
+- **Termos com Tradução Forçada:** Para `strategy="translate"`, termos em inglês que permaneçam literais na saída do Google são pós-substituídos pelo termo em português definido no glossário.
+
+### 6.5. Backoff Adaptativo para HTTP 429 no Google
+- Compartilhamento de contador com `threading.Lock`.
+- Ao registrar 3 erros 429 consecutivos, reduz os workers concorrentes de 4 para 1 e aplica suspensão progressiva (10s, 20s, 40s).
+- Restaura automaticamente a concorrência total após 5 minutos sem incidentes.
+
+---
+
+## 7. Próximos Passos (Fase 2 e Fase 3)
 Consultar a tabela de status no [PLANO_EXECUCAO.md](PLANO_EXECUCAO.md) para prosseguir:
-- **T1.2:** Diálogo "Testar 1 Parágrafo (Preview)" na UI.
-- **T1.3:** Pós-processamento editorial PT-BR opcional (travessão em diálogos e reticências tipográficas).
-- **T1.4:** Proteção de nomes próprios no Google Translate via tokens neutros.
-- **T1.5:** Backoff adaptativo para 429 no Google.
-- **Fase 2:** Analisador estatístico prévio (`book_analyzer.py`), painel interativo de glossário no Qt e QA automático.
-- **Fase 3:** Leitor ao Vivo durante a tradução e Exportação Parcial instantânea.
+- **T2.1:** Analisador estatístico prévio (`book_analyzer.py`) para extração rápida de termos e entidades (< 2s).
+- **T2.2:** Classificação assistida por IA para os top 150 termos identificados.
+- **T2.3:** Painel interativo de glossário no Qt (`QTableView` com filtros e ações em massa).
+- **T2.4:** Exportação e importação de glossários de séries (`serie_<nome>.json`).
+- **T2.5:** Injeção de contexto deslizante de 2 parágrafos para modelos de linguagem.
+- **T2.6:** Módulo de QA automático pós-tradução (`qa.py`).
+- **T2.7:** Modo híbrido (Rascunho rápido Google + Revisão e polimento por IA).
+- **Fase 3:** Leitor ao Vivo durante a tradução (`job_segments`), edição rápida em tabela e exportação parcial instantânea (`CacheOnlyTranslator`).
