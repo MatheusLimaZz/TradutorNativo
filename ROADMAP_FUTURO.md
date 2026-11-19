@@ -14,30 +14,15 @@ Documento de arquitetura e especificações planejadas para próximas versões d
 
 ---
 
-## 0. Fundação (pré-requisitos)
+## 0. Fundação (pré-requisitos) — ✅ CONCLUÍDO
 
-### 0.1 Job por livro com status por capítulo
-**Problema atual:** `epub_processor.translate_epub` e `pdf_processor.translate_pdf` enviam **todos os blocos do livro em uma única chamada** `translator.translate_batch(...)`, deduplicados globalmente e sem vínculo com o capítulo. Não existe o estado "capítulo X pronto".
+### 0.1 Job por livro com status por capítulo (✅ CONCLUÍDO)
+**Problema resolvido:** `epub_processor.translate_epub` e `pdf_processor.translate_pdf` agora dividem a obra em unidades sequenciais (`Unit`) processadas via `chapter_runner.py` e registradas no `job_store.py` (`jobs`, `job_chapters`, `job_segments`).
+- Processa **capítulo a capítulo em ordem**, respeitando `preferred_group_size` (Google agrupa 300 segmentos, LLMs 1 capítulo).
+- Suporta retomada, seletor de intervalo de capítulos/páginas e callbacks de conclusão por capítulo.
 
-**Proposta:**
-- Nova tabela no `cache.db`:
-  ```sql
-  CREATE TABLE job_segments (
-      book_hash  TEXT,     -- sha256 do arquivo de entrada
-      chapter    INTEGER,  -- índice do capítulo/página
-      idx        INTEGER,  -- índice do bloco dentro do capítulo
-      cache_key  TEXT,
-      status     TEXT,     -- queued | translating | done | failed
-      PRIMARY KEY (book_hash, chapter, idx)
-  );
-  ```
-- Processar **capítulo a capítulo em ordem** (mantendo paralelismo de lotes dentro do capítulo).
-- Benefícios: retomada após crash, Leitor ao Vivo, exportação parcial, intervalo de capítulos, progresso real por capítulo.
-
-### 0.2 Chave de cache dependente apenas dos termos relevantes
-**Problema atual:** `TranslationCache.make_key` inclui o **texto inteiro do glossário** no hash. Qualquer alteração no glossário invalida o cache do livro inteiro.
-
-**Proposta:** incluir na chave apenas as entradas do glossário **que aparecem no segmento** (ordenadas). Alterar um termo invalida somente os parágrafos que o contêm.
+### 0.2 Chave de cache dependente apenas dos termos relevantes (✅ CONCLUÍDO)
+**Problema resolvido:** Implementado `glossary.py` com `Glossary` e `GlossaryEntry`. O fingerprint da chave de cache agora inclui apenas os termos presentes no segmento e regras globais. Alterações em termos não relacionados mantêm o cache intacto. Inclui fallback de migração automática para chaves legadas.
 
 ---
 

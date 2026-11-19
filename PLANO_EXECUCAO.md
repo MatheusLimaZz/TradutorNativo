@@ -321,11 +321,11 @@ Ao final de **cada fase**:
 ## Status
 | Tarefa | Status |
 |---|---|
-| P.1 Git baseline | ⬜ |
-| T0.1 Ordem pelo spine | ⬜ |
-| T0.2 Glossário estruturado + chave relevante | ⬜ |
-| T0.3 Job por livro + capítulos em ordem | ⬜ |
-| T0.4 Seletor de intervalo | ⬜ |
+| P.1 Git baseline | ✅ |
+| T0.1 Ordem pelo spine | ✅ |
+| T0.2 Glossário estruturado + chave relevante | ✅ |
+| T0.3 Job por livro + capítulos em ordem | ✅ |
+| T0.4 Seletor de intervalo | ✅ |
 | T1.1 OpenAICompatibleTranslator + perfis | ⬜ |
 | T1.2 Testar 1 parágrafo | ⬜ |
 | T1.3 Pós-processamento editorial | ⬜ |
