@@ -26,17 +26,37 @@ _BASE_RUNTIME_DIR = (
 DEFAULT_CACHE_PATH = os.path.join(_BASE_RUNTIME_DIR, "cache.db")
 DEFAULT_LOG_PATH = os.path.join(_BASE_RUNTIME_DIR, "translator.log")
 _LOG_LOCK = threading.Lock()
+_LOG_LISTENERS: list[Callable[[str], None]] = []
+
+
+def register_log_listener(cb: Callable[[str], None]) -> None:
+    with _LOG_LOCK:
+        if cb not in _LOG_LISTENERS:
+            _LOG_LISTENERS.append(cb)
+
+
+def unregister_log_listener(cb: Callable[[str], None]) -> None:
+    with _LOG_LOCK:
+        if cb in _LOG_LISTENERS:
+            _LOG_LISTENERS.remove(cb)
 
 
 def _log_event(message: str) -> None:
-    """Append a timestamped diagnostic message to translator.log."""
+    """Append a timestamped diagnostic message to translator.log and notify listeners."""
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     try:
         with _LOG_LOCK:
             with open(DEFAULT_LOG_PATH, "a", encoding="utf-8") as f:
                 f.write(f"[{ts}] {message}\n")
+            listeners = list(_LOG_LISTENERS)
     except Exception:
-        pass
+        listeners = []
+
+    for listener in listeners:
+        try:
+            listener(message)
+        except Exception:
+            pass
 
 
 def _should_cache(core: str, translated_core: str) -> bool:
@@ -492,6 +512,8 @@ class OllamaTranslator(BaseTranslator):
             data = resp.json()
             models = [m["name"] for m in data.get("models", []) if "name" in m]
             return {"online": True, "models": models, "error": None, "url": url}
+        except RuntimeError:
+            raise
         except Exception as exc:
             return {"online": False, "models": [], "error": str(exc), "url": url}
 
@@ -627,7 +649,10 @@ class OllamaTranslator(BaseTranslator):
                 seg_id = int(match.group(1))
                 if 0 <= seg_id < len(group):
                     parsed[seg_id] = match.group(2).strip()
-        except Exception:
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            _log_event(f"[{self.engine_name}] Falha na resposta em lote: {exc}")
             parsed = {}
 
         output: list[str] = []
@@ -723,6 +748,8 @@ class LMStudioTranslator(OllamaTranslator):
             data = resp.json()
             models = [m["id"] for m in data.get("data", []) if "id" in m]
             return {"online": True, "models": models, "error": None, "url": clean_url}
+        except RuntimeError:
+            raise
         except Exception as exc:
             return {"online": False, "models": [], "error": str(exc), "url": clean_url}
 
@@ -779,7 +806,7 @@ class OpenAICompatibleTranslator(BaseTranslator):
         )
         self.base_url = self._normalize_v1_url(base_url)
         self.api_key = api_key or ""
-        self.model = model or "default"
+        self.model = (model or "default").strip().removeprefix("models/")
         self.temperature = float(temperature)
         self.workers = max(1, int(workers))
         self.max_batch_chars = int(max_batch_chars)
@@ -821,7 +848,11 @@ class OpenAICompatibleTranslator(BaseTranslator):
             resp.raise_for_status()
             data = resp.json()
             models_data = data.get("data", [])
-            return [m["id"] for m in models_data if isinstance(m, dict) and "id" in m]
+            return [
+                m["id"].removeprefix("models/")
+                for m in models_data
+                if isinstance(m, dict) and "id" in m
+            ]
         except Exception:
             return []
 
@@ -837,6 +868,8 @@ class OpenAICompatibleTranslator(BaseTranslator):
             data = resp.json()
             models = [m["id"] for m in data.get("data", []) if isinstance(m, dict) and "id" in m]
             return {"online": True, "models": models, "error": None, "url": v1}
+        except RuntimeError:
+            raise
         except Exception as exc:
             return {"online": False, "models": [], "error": str(exc), "url": v1}
 
@@ -902,15 +935,25 @@ class OpenAICompatibleTranslator(BaseTranslator):
                 if resp.status_code == 429:
                     retry_after = resp.headers.get("Retry-After")
                     delay = float(retry_after) if retry_after else (1.5 * (attempt + 1))
-                    _log_event(f"[{self.engine_name}] 429 Rate limit. Sleeping {delay:.1f}s...")
+                    _log_event(f"[{self.engine_name}] 429 Rate limit. Aguardando {delay:.1f}s...")
                     time.sleep(delay)
                     continue
+                if resp.status_code in (400, 401, 403, 404):
+                    err_msg = resp.text[:300]
+                    _log_event(f"[{self.engine_name}] Erro da API (HTTP {resp.status_code}): {err_msg}")
+                    raise RuntimeError(f"Erro da API (HTTP {resp.status_code}): {err_msg}")
                 resp.raise_for_status()
                 data = resp.json()
                 choices = data.get("choices") or []
                 if not choices:
                     return ""
                 return choices[0].get("message", {}).get("content", "")
+            except requests.exceptions.ConnectionError as exc:
+                msg = f"[{self.engine_name}] Não foi possível conectar a {url}. O servidor está ativo?"
+                _log_event(msg)
+                raise RuntimeError(msg) from exc
+            except RuntimeError:
+                raise
             except Exception as exc:
                 if attempt == 3:
                     _log_event(f"[{self.engine_name}] _call_chat falhou após 4 tentativas: {exc}")
@@ -973,6 +1016,8 @@ class OpenAICompatibleTranslator(BaseTranslator):
                 val = m.group(2).strip()
                 if 0 <= idx < len(group) and idx not in parsed:
                     parsed[idx] = val
+        except RuntimeError:
+            raise
         except Exception as exc:
             _log_event(f"[{self.engine_name}] Erro no formato compacto: {exc}")
             parsed = {}
@@ -1076,7 +1121,10 @@ class OpenAICompatibleTranslator(BaseTranslator):
                 seg_id = int(match.group(1))
                 if 0 <= seg_id < len(group):
                     parsed[seg_id] = match.group(2).strip()
-        except Exception:
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            _log_event(f"[{self.engine_name}] Falha na resposta em lote: {exc}")
             parsed = {}
 
         output: list[str] = []
@@ -1616,6 +1664,8 @@ class HybridTranslator(BaseTranslator):
                 idx = int(match.group(1))
                 if 0 <= idx < len(group):
                     parsed[idx] = match.group(2).strip()
+        except RuntimeError:
+            raise
         except Exception as exc:
             _log_event(f"[hybrid] Falha na revisão por IA ({exc}). Mantendo rascunho do Google.")
             parsed = {}

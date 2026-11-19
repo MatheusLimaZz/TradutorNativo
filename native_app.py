@@ -75,6 +75,8 @@ from translator_engine import (
     TranslationCache,
     TranslationCancelled,
     build_translator,
+    register_log_listener,
+    unregister_log_listener,
 )
 
 APP_DIR = (
@@ -422,6 +424,7 @@ class TranslationWorker(QThread):
         self.log_added.emit(f"[{ts}] {msg}")
 
     def run(self) -> None:
+        register_log_listener(self._emit_log)
         try:
             self._emit_log(f"Iniciando tradução com motor '{self.settings['engine']}'...")
             translator = build_translator(
@@ -464,6 +467,8 @@ class TranslationWorker(QThread):
         except Exception as exc:
             self._emit_log(f"ERRO: {exc}")
             self.failed.emit(str(exc))
+        finally:
+            unregister_log_listener(self._emit_log)
 
 
 class ProviderConfigDialog(QDialog):
