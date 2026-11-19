@@ -303,6 +303,42 @@ Novo módulo `postprocess.py` com funções puras + checkbox na UI "Padrão edit
 
 ---
 
+## FASE 4 — Detecção Semântica de Capítulos e Elementos do Ebook
+
+### T4.1 — Classificador Semântico de Seções (`section_classifier.py` / `epub_processor.py`)
+- Identificar automaticamente os papéis e categorias de cada arquivo/unidade do livro:
+  - **Pré-textuais:** `cover` (Capa), `titlepage` (Folha de Rosto), `copyright` (Ficha Catalográfica), `dedication` (Dedicatória), `toc` (Sumário / Índice).
+  - **Corpo Narrativo:** `prologue` (Prólogo), `chapter` (Capítulo numerado/nomeado), `epilogue` (Epílogo).
+  - **Pós-textuais:** `appendix` (Apêndice), `afterword` (Posfácio), `notes` (Notas), `acknowledgements` (Agradecimentos), `about-author` (Sobre o Autor).
+- Heurísticas combinadas:
+  1. Metadados do OPF (`<guide><reference type="...">`, manifest `properties="cover-image"`, `properties="nav"`).
+  2. Nomes de arquivo padronizados (`cover.xhtml`, `title.xhtml`, `toc.xhtml`, `nav.xhtml`).
+  3. Varredura dos primeiros cabeçalhos (`<h1>`–`<h3>`), classes CSS semânticas e texto inicial (ex.: *"All rights reserved"*, *"ISBN"*).
+
+### T4.2 — Extrator do Número e Título Real do Capítulo
+- Em vez de atribuir números ordinais cegos a partir do arquivo 1 (onde a Capa virava "Capítulo 1" e o primeiro capítulo virava "Capítulo 7"):
+  - Extrair o número real do capítulo via regex em cabeçalhos: `(?:Chapter|Capítulo|Capitulo|Ch\.)\s+(\d+|[IVXLCDM]+|[A-Za-z\-]+)`.
+  - Cruzar com itens do `toc.ncx` / `nav.xhtml` para obter o título real (ex.: `"Capítulo 1 — O Despertar"`).
+  - Seções pré-textuais e pós-textuais recebem identificador e rótulo explícito sem número de capítulo falso (ex.: `[Capa]`, `[Sumário]`, `[Prólogo]`).
+
+### T4.3 — Seletor de Intervalo Inteligente na Interface (`native_app.py`)
+- Substituir o seletor ordinal cego (`Do capítulo 1 ao 52`) por um seletor amigável e semântico:
+  - Exibe no combo / spinbox o número narrativo real: ex. `De: Cap. 1 (O Começo) até: Cap. 40 (O Fim)`.
+  - Opção checkbox: `[x] Pular elementos não narrativos (Capa, Ficha Técnica, Sumário)` — ativada por padrão para economizar tempo e tokens.
+  - Para PDF: manter seleção por páginas físicas, mas permitindo seleção por seção/capítulo se o PDF contiver Outline/Bookmarks estruturados.
+
+### T4.4 — Exibição Semântica no Leitor ao Vivo e Relatórios
+- Na aba "Ler Agora", a lista lateral de capítulos exibe ícones e nomes claros:
+  - `📘 Capa`
+  - `📑 Sumário`
+  - `🟢 Prólogo`
+  - `🟢 Cap. 1 — O Começo`
+  - `🟢 Cap. 2 — A Jornada`
+  - `⚪ Cap. 3 — A Batalha`
+- Na exportação parcial e nos logs, referenciar sempre pelo nome e número real do capítulo em vez do índice interno do spine.
+
+---
+
 ## Adiado (não executar)
 - **Pool multi-motor:** mistura estilos entre capítulos e fragmenta o cache. Só reavaliar se o usuário pedir explicitamente.
 
@@ -343,4 +379,8 @@ Ao final de **cada fase**:
 | T3.3 Edição rápida | ✅ |
 | T3.4 `[[N]]` + streaming | ✅ |
 | T3.5 Buffer de UI | ✅ |
+| T4.1 Classificador semântico de seções (Capa, Sumário, Capítulo) | ⬜ |
+| T4.2 Extrator do número e título real de capítulo | ⬜ |
+| T4.3 Seletor semântico de intervalo | ⬜ |
+| T4.4 Exibição semântica no Leitor ao Vivo | ⬜ |
 | ✅ (já feito) Espaço após pontuação e aspas no Google | ✅ |

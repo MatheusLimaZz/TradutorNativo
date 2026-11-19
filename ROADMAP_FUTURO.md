@@ -10,6 +10,7 @@ Documento de arquitetura e especificações planejadas para próximas versões d
 | **1 – Ganhos rápidos** | §3.1 `OpenAICompatibleProvider`, §4.4 Testar parágrafo, §4.1 Seletor de intervalo, §5 Google Aprimorado | ✅ Concluído | Baixo custo, alto impacto imediato |
 | **2 – Qualidade** | §1 Analisador prévio, §1.4 Glossário por série, §6.1 Contexto entre lotes, §6.2 QA automático, §5.5 Híbrido | ✅ Concluído | Maior salto de qualidade literária |
 | **3 – UX ao vivo** | §2 Leitor ao Vivo, §2.2 Exportação parcial, §4.2 Streaming, §4.3 Buffer de UI | ✅ Concluído | Depende da Fase 0 |
+| **4 – Semântica de Capítulos** | §7 Classificação de seções (Capa, Sumário), número real do capítulo, filtro pré-textual | 🎯 Planejado | Evita traduzir capa/sumário por engano e elimina números ordinais cegos |
 | **Adiado** | §3.3 Pool multi-motor | ⏸ Adiado | Mistura estilos entre capítulos e fragmenta o cache |
 
 ---
@@ -124,3 +125,39 @@ Inspecionar a qualidade e começar a ler **enquanto a tradução ainda está em 
 
 1. **Contexto entre lotes:** enviar os 1–2 parágrafos anteriores como contexto **somente leitura** no prompt da IA. Melhora muito gênero, pronomes e continuidade de diálogos.
 2. **QA automático pós-tradução:** detectar segmentos idênticos ao original, vazios, com marcadores/tags perdidos ou com pontuação colada, e oferecer **"Retraduzir apenas os problemáticos"**.
+
+---
+
+## 7. Detecção Semântica de Capítulos e Elementos do Ebook (Planejado)
+
+### 7.1. O Problema da Numeração Ordinal Cega
+- Atualmente, tanto no seletor de intervalo quanto no leitor ao vivo, as unidades são numeradas simplesmente pela ordem do arquivo no spine do EPUB (1, 2, 3... até o total).
+- Porém, em praticamente todos os ebooks comerciais:
+  - O arquivo 1 é a **Capa** (`cover.xhtml`).
+  - O arquivo 2 é a **Folha de Rosto** (`titlepage.xhtml`).
+  - O arquivo 3 é a **Ficha Catalográfica / Copyright**.
+  - O arquivo 4 é a **Dedicatória**.
+  - O arquivo 5 é o **Sumário** (`toc.xhtml`).
+  - O arquivo 6 é o **Prólogo**.
+  - Somente no arquivo 7 começa o verdadeiro **Capítulo 1**.
+- Isso causa dois grandes problemas:
+  1. O usuário que escolhe traduzir "do capítulo 1 ao 10" acaba traduzindo capa, direitos autorais e sumário, e para no capítulo 4 real.
+  2. Para traduzir a partir do capítulo 20, o usuário precisa adivinhar qual o número interno do arquivo correspondente.
+
+### 7.2. Por que "Por Capítulos" é superior a "Por Páginas" em Ebooks
+- **EPUB e MOBI são formatos de texto fluido (*reflowable*):** não possuem páginas físicas fixas. O número de páginas muda conforme a tela, o tamanho da fonte e as margens do leitor. Traduzir um EPUB por páginas exigiria uma paginação artificial e arbitrária que quebra parágrafos e perde a coerência semântica.
+- **A unidade natural é o Capítulo / Seção.**
+- **Para PDF:** Como o PDF possui páginas fixas, mantém-se a seleção por páginas físicas, mas adiciona-se suporte a navegação por Bookmarks/Outline quando disponíveis.
+
+### 7.3. Especificação da Solução
+1. **Classificação Automática de Seções (`section_classifier.py`):**
+   - **Pré-textuais:** `cover`, `titlepage`, `copyright`, `dedication`, `toc`.
+   - **Corpo Narrativo:** `prologue`, `chapter` (numerado ou nomeado), `epilogue`.
+   - **Pós-textuais:** `appendix`, `afterword`, `notes`, `acknowledgements`, `about-author`.
+2. **Extração do Número e Nome Real:**
+   - Analisar cabeçalhos `<h1>` a `<h3>` e títulos do `toc.ncx` / `nav.xhtml` usando regex multilíngue (`Chapter\s+(\d+|[IVXLCDM]+|[A-Za-z\-]+)` / `Capítulo\s+...`).
+3. **Interface Inteligente no Seletor de Intervalo:**
+   - Checkbox: `[x] Pular elementos não narrativos (Capa, Ficha Técnica, Sumário)` (ativado por padrão).
+   - Dropdown / seletor semântico: `De: Cap. 1 — O Início   Até: Cap. 35 — O Confronto`.
+4. **Visualização no Leitor ao Vivo:**
+   - Lista lateral com ícones semânticos: `📘 Capa`, `📑 Sumário`, `🟢 Prólogo`, `🟢 Cap. 1 — O Início`, etc.

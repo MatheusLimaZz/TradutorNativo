@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 import os
 import re
-from typing import Optional
+from typing import Any, Optional
 
 from job_store import compute_file_hash
 from pipeline import list_book_units

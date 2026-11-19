@@ -16,7 +16,7 @@ from bs4 import BeautifulSoup
 import native_app
 from book_analyzer import analyze_book
 from epub_processor import protect_inline_tags, restore_inline_tags, translate_epub
-from glossary import Glossary, GlossaryEntry
+from glossary import Glossary, GlossaryEntry, load_book_glossary, save_book_glossary
 from job_store import JobStore
 from mobi_processor import find_ebook_convert, translate_mobi
 from pdf_processor import translate_pdf
@@ -1153,6 +1153,44 @@ class BookTranslatorTests(unittest.TestCase):
         self.assertEqual(emitted_segments[0], "Segmento zero")
         self.assertIn(1, emitted_segments)
         self.assertIn("Segmento um", emitted_segments[1])
+
+    def test_book_glossary_persistence(self) -> None:
+        """Verify load_book_glossary and save_book_glossary persist and retrieve cleanly without NameError."""
+        book_hash = "test_hash_12345"
+        g = Glossary(entries=[GlossaryEntry(source="Hero", target="Herói", category="person")])
+        save_book_glossary(book_hash, g)
+
+        loaded = load_book_glossary(book_hash)
+        self.assertEqual(len(loaded.entries), 1)
+        self.assertEqual(loaded.entries[0].source, "Hero")
+        self.assertEqual(loaded.entries[0].target, "Herói")
+
+        # Cleanup
+        from glossary import get_book_glossary_path
+        p = get_book_glossary_path(book_hash)
+        if os.path.exists(p):
+            os.remove(p)
+
+    def test_native_app_start_translation_flow(self) -> None:
+        """Verify native_app MainWindow can initialize and trigger translation without unhandled exceptions."""
+        from PySide6.QtWidgets import QApplication
+        from native_app import MainWindow
+        app = QApplication.instance() or QApplication([])
+        win = MainWindow()
+
+        sample_epub = os.path.join(self.tmpdir, "ui_flow_test.epub")
+        create_sample_epub(sample_epub)
+        win._set_input_file(sample_epub)
+
+        idx = win.engine_combo.findData("google")
+        win.engine_combo.setCurrentIndex(idx)
+
+        # Call _start_translation and verify worker initializes
+        win._start_translation()
+        self.assertIsNotNone(win.trans_worker)
+        # Cancel worker to clean up gracefully
+        win.trans_worker.request_cancel()
+        win.trans_worker.wait(2000)
 
 
 if __name__ == "__main__":

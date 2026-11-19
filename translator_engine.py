@@ -1675,6 +1675,19 @@ def build_translator(
     editorial_ptbr: bool = False,
 ) -> BaseTranslator:
     """Factory to instantiate the requested translator engine."""
+    if engine == "hybrid":
+        if provider_profile is None:
+            from providers import load_profiles
+            profs = load_profiles()
+            provider_profile = profs[0] if profs else None
+        return HybridTranslator(
+            reviewer_profile=provider_profile,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            glossary=glossary,
+            cache=cache,
+            editorial_ptbr=editorial_ptbr,
+        )
     if provider_profile is not None:
         compact_fmt = getattr(provider_profile, "compact_format", False)
         return OpenAICompatibleTranslator(
@@ -1730,19 +1743,6 @@ def build_translator(
         )
     if engine == "google":
         return GoogleBatchTranslator(
-            source_lang=source_lang,
-            target_lang=target_lang,
-            glossary=glossary,
-            cache=cache,
-            editorial_ptbr=editorial_ptbr,
-        )
-    if engine == "hybrid":
-        if provider_profile is None:
-            from providers import load_profiles
-            profs = load_profiles()
-            provider_profile = profs[0] if profs else None
-        return HybridTranslator(
-            reviewer_profile=provider_profile,
             source_lang=source_lang,
             target_lang=target_lang,
             glossary=glossary,
