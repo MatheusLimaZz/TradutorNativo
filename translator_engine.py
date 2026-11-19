@@ -16,6 +16,8 @@ from typing import Callable, Generator, Optional
 import requests
 from requests.adapters import HTTPAdapter
 
+from glossary import Glossary, GlossaryEntry
+
 _BASE_RUNTIME_DIR = (
     os.path.dirname(sys.executable)
     if getattr(sys, "frozen", False)
@@ -203,12 +205,17 @@ class BaseTranslator:
         self,
         source_lang: str = "auto",
         target_lang: str = "Português do Brasil",
-        glossary: str = "",
+        glossary: str | Glossary = "",
         cache: Optional[TranslationCache] = None,
     ) -> None:
         self.source_lang = source_lang or "auto"
         self.target_lang = target_lang or "Português do Brasil"
-        self.glossary = glossary or ""
+        if isinstance(glossary, Glossary):
+            self.glossary_obj = glossary
+            self.glossary = glossary.to_text()
+        else:
+            self.glossary = glossary or ""
+            self.glossary_obj = Glossary.parse_text(self.glossary)
         self.cache = cache or TranslationCache()
 
     @property
@@ -216,6 +223,17 @@ class BaseTranslator:
         return "default"
 
     def _cache_key(self, core_text: str) -> str:
+        fp = self.glossary_obj.fingerprint_for(core_text)
+        return self.cache.make_key(
+            self.engine_name,
+            self.model_id,
+            self.source_lang,
+            self.target_lang,
+            fp,
+            core_text,
+        )
+
+    def _legacy_cache_key(self, core_text: str) -> str:
         return self.cache.make_key(
             self.engine_name,
             self.model_id,
@@ -224,6 +242,13 @@ class BaseTranslator:
             self.glossary,
             core_text,
         )
+
+    def cache_key_for(self, raw_text: str) -> str:
+        """Public helper to compute cache key for a raw segment."""
+        if not raw_text or not raw_text.strip():
+            return ""
+        _lead, core, _trail = _split_outer_whitespace(raw_text)
+        return self._cache_key(core)
 
     def _translate_uncached(
         self,
@@ -265,6 +290,23 @@ class BaseTranslator:
             pending_entries.append((idx, lead, core, trail, key))
 
         cached_map = self.cache.get_many(keys_to_lookup)
+
+        # Legacy fallback migration: if glossary is active and key was missed, check old whole-glossary key
+        missing_entries = [e for e in pending_entries if e[4] not in cached_map]
+        if missing_entries and self.glossary.strip():
+            legacy_keys_map = {self._legacy_cache_key(e[2]): e[4] for e in missing_entries}
+            legacy_found = self.cache.get_many(list(legacy_keys_map.keys()))
+            if legacy_found:
+                migrated_rows = []
+                for leg_k, trans_val in legacy_found.items():
+                    new_k = legacy_keys_map[leg_k]
+                    cached_map[new_k] = trans_val
+                    matching_entry = next((e for e in missing_entries if e[4] == new_k), None)
+                    if matching_entry:
+                        migrated_rows.append((new_k, matching_entry[2], trans_val))
+                if migrated_rows:
+                    self.cache.set_many(migrated_rows)
+
         for idx, lead, core, trail, key in pending_entries:
             cached = cached_map.get(key)
             if cached is not None:
@@ -383,14 +425,23 @@ class OllamaTranslator(BaseTranslator):
                 except json.JSONDecodeError:
                     yield {"status": line}
 
-    def _build_system_prompt(self, single: bool = False) -> str:
+    def _build_system_prompt(self, single: bool = False, batch_texts: Optional[list[str]] = None) -> str:
         src_desc = (
             "the source language detected automatically"
             if self.source_lang.lower() in ("auto", "detect", "automático")
             else self.source_lang
         )
         glossary_block = ""
-        if self.glossary.strip():
+        if batch_texts:
+            rel = self.glossary_obj.relevant_for_batch(batch_texts)
+            block = self.glossary_obj.to_prompt_block(rel)
+            if block:
+                glossary_block = f"\nGlossary / specific terminology rules (follow strictly):\n{block}\n"
+        elif not self.glossary_obj.is_empty():
+            block = self.glossary_obj.to_prompt_block()
+            if block:
+                glossary_block = f"\nGlossary / specific terminology rules (follow strictly):\n{block}\n"
+        elif self.glossary.strip():
             glossary_block = (
                 "\nGlossary / specific terminology rules (follow strictly):\n"
                 f"{self.glossary.strip()}\n"
@@ -439,7 +490,7 @@ class OllamaTranslator(BaseTranslator):
         return data.get("message", {}).get("content", "")
 
     def _translate_single(self, text: str) -> str:
-        system_prompt = self._build_system_prompt(single=True)
+        system_prompt = self._build_system_prompt(single=True, batch_texts=[text])
         for attempt in range(3):
             try:
                 raw = self._call_chat(system_prompt, text)
@@ -461,7 +512,7 @@ class OllamaTranslator(BaseTranslator):
 
         prompt_lines = [f'<seg id="{i}">{txt}</seg>' for i, txt in enumerate(group)]
         user_prompt = "\n".join(prompt_lines)
-        system_prompt = self._build_system_prompt(single=False)
+        system_prompt = self._build_system_prompt(single=False, batch_texts=group)
 
         parsed: dict[int, str] = {}
         try:
@@ -863,7 +914,7 @@ def build_translator(
     ollama_model: str = "qwen2.5:7b",
     lmstudio_url: str = LMStudioTranslator.DEFAULT_URL,
     lmstudio_model: str = "local-model",
-    glossary: str = "",
+    glossary: str | Glossary = "",
     cache: Optional[TranslationCache] = None,
 ) -> BaseTranslator:
     """Factory to instantiate the requested translator engine."""

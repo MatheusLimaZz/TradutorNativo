@@ -15,6 +15,7 @@ from bs4 import BeautifulSoup
 
 import native_app
 from epub_processor import protect_inline_tags, restore_inline_tags, translate_epub
+from glossary import Glossary, GlossaryEntry
 from mobi_processor import find_ebook_convert, translate_mobi
 from pdf_processor import translate_pdf
 from pipeline import translate_book
@@ -365,6 +366,65 @@ class BookTranslatorTests(unittest.TestCase):
         idx_ch2 = next(i for i, t in enumerate(order_seen) if "Second Alphabetical But First In Spine" in t)
         idx_ch1 = next(i for i, t in enumerate(order_seen) if "First Alphabetical But Second In Spine" in t)
         self.assertLess(idx_ch2, idx_ch1, "Chapter 2 should be processed before Chapter 1 according to spine")
+
+    def test_glossary_backward_compatibility_empty(self) -> None:
+        """When glossary is empty, cache key must match the legacy hashlib calculation exactly."""
+        tr = MockTranslator(cache=self.cache)
+        core_text = "Hello world of cultivators!"
+        computed_key = tr._cache_key(core_text)
+
+        # Legacy manual formula: engine|model|src|tgt|glossary.strip()|text
+        import hashlib
+        legacy_payload = f"mock|default|auto|Português do Brasil||{core_text}"
+        expected_key = hashlib.sha256(legacy_payload.encode("utf-8")).hexdigest()
+        self.assertEqual(computed_key, expected_key)
+
+    def test_glossary_term_isolation(self) -> None:
+        """Modifying term B in the glossary must not change the cache key of segments containing only term A."""
+        tr1 = MockTranslator(glossary="Dragon = Dragão\nPhoenix = Fênix", cache=self.cache)
+        dragon_text = "The ancient Dragon soared into the clouds."
+        key1 = tr1._cache_key(dragon_text)
+
+        # Now change Phoenix -> Pássaro de Fogo
+        tr2 = MockTranslator(glossary="Dragon = Dragão\nPhoenix = Pássaro de Fogo", cache=self.cache)
+        key2 = tr2._cache_key(dragon_text)
+        self.assertEqual(key1, key2, "Altering unrelated term Phoenix must not invalidate Dragon segment cache key")
+
+        # Modifying Dragon itself DOES change the key
+        tr3 = MockTranslator(glossary="Dragon = Dragão Dourado\nPhoenix = Fênix", cache=self.cache)
+        key3 = tr3._cache_key(dragon_text)
+        self.assertNotEqual(key1, key3, "Altering the matching term Dragon MUST change the cache key")
+
+    def test_glossary_legacy_fallback_migration(self) -> None:
+        """A segment cached under the legacy whole-glossary key format should be migrated on lookup."""
+        glossary_str = "Sword = Espada\nShield = Escudo"
+        tr = MockTranslator(glossary=glossary_str, cache=self.cache)
+        core_text = "He forged a legendary Sword."
+
+        legacy_key = tr._legacy_cache_key(core_text)
+        new_key = tr._cache_key(core_text)
+        self.assertNotEqual(legacy_key, new_key)
+
+        # Pre-populate cache ONLY under legacy key
+        self.cache.set(legacy_key, core_text, "Ele forjou uma Espada lendária.")
+        self.assertIsNone(self.cache.get(new_key))
+
+        # translate_batch should find it via fallback and migrate it
+        res = tr.translate_batch([f"  {core_text}  "])
+        self.assertEqual(res, ["  Ele forjou uma Espada lendária.  "])
+        self.assertEqual(self.cache.get(new_key), "Ele forjou uma Espada lendária.")
+
+    def test_glossary_prompt_filtering(self) -> None:
+        """OllamaTranslator system prompt should only include glossary entries present in the batch."""
+        ot = OllamaTranslator(
+            model="test-model",
+            glossary="Daoist = Taoísta\nPill = Pílula\nCauldron = Caldeirão",
+            cache=self.cache,
+        )
+        prompt = ot._build_system_prompt(single=False, batch_texts=["He consumed the divine Pill."])
+        self.assertIn("Pill", prompt)
+        self.assertNotIn("Daoist", prompt)
+        self.assertNotIn("Cauldron", prompt)
 
 
 if __name__ == "__main__":
