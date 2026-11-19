@@ -586,6 +586,75 @@ class BookTranslatorTests(unittest.TestCase):
         # Group size was 35, so first batch had 40 items (4 units), second had 40 (4 units), third had 20 (2 units)
         self.assertEqual(batch_sizes, [40, 40, 20])
 
+    def test_chapter_range_partial_translation(self) -> None:
+        """Translating range 2-3 of a 4-chapter EPUB must leave chapters 1 & 4 in original language."""
+        in_epub = os.path.join(self.tmpdir, "range_test.epub")
+        out_path = native_app.resolve_clean_output_path(
+            self.tmpdir, "range_test", ".epub", chapter_range=(2, 3)
+        )
+        self.assertIn("_cap2-3.epub", out_path)
+
+        container_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+            '</container>'
+        )
+        opf_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="BookId">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Range Test</dc:title></metadata>'
+            '<manifest>'
+            '<item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="c3" href="c3.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="c4" href="c4.xhtml" media-type="application/xhtml+xml"/>'
+            '</manifest>'
+            '<spine><itemref idref="c1"/><itemref idref="c2"/><itemref idref="c3"/><itemref idref="c4"/></spine>'
+            '</package>'
+        )
+        c1 = '<html><body><h1>Chapter 1</h1><p>Hello in chapter one.</p></body></html>'
+        c2 = '<html><body><h1>Chapter 2</h1><p>Hello in chapter two.</p></body></html>'
+        c3 = '<html><body><h1>Chapter 3</h1><p>Hello in chapter three.</p></body></html>'
+        c4 = '<html><body><h1>Chapter 4</h1><p>Hello in chapter four.</p></body></html>'
+
+        with zipfile.ZipFile(in_epub, "w") as zf:
+            zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+            zf.writestr("META-INF/container.xml", container_xml, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/content.opf", opf_xml, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/c1.xhtml", c1, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/c2.xhtml", c2, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/c3.xhtml", c3, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/c4.xhtml", c4, compress_type=zipfile.ZIP_DEFLATED)
+
+        # Test list_book_units
+        from pipeline import list_book_units
+        detected_units = list_book_units(in_epub)
+        self.assertEqual(len(detected_units), 4)
+
+        translate_book(
+            input_path=in_epub,
+            output_path=out_path,
+            translator=self.translator,
+            chapter_range=(2, 3),
+        )
+
+        with zipfile.ZipFile(out_path, "r") as zout:
+            c1_out = zout.read("OEBPS/c1.xhtml").decode("utf-8")
+            c2_out = zout.read("OEBPS/c2.xhtml").decode("utf-8")
+            c3_out = zout.read("OEBPS/c3.xhtml").decode("utf-8")
+            c4_out = zout.read("OEBPS/c4.xhtml").decode("utf-8")
+
+        # Chapter 1 & 4 must NOT be translated ("Hello" remains, not "Olá")
+        self.assertIn("Hello in chapter one.", c1_out)
+        self.assertNotIn("Olá in chapter one.", c1_out)
+
+        self.assertIn("Olá in chapter two.", c2_out)
+        self.assertIn("Olá in chapter three.", c3_out)
+
+        self.assertIn("Hello in chapter four.", c4_out)
+        self.assertNotIn("Olá in chapter four.", c4_out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

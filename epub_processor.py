@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import urllib.parse
 import zipfile
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from bs4 import BeautifulSoup, NavigableString, Tag
 
@@ -304,6 +304,77 @@ def _insert_bilingual_original(element: Tag, soup: BeautifulSoup) -> None:
         element.insert(0, orig_div)
     else:
         element.insert_before(orig_div)
+
+
+def list_epub_units(input_path: str) -> list[dict[str, Any]]:
+    """Quickly inspect an EPUB file to list chapter units without full extraction."""
+    if not os.path.exists(input_path):
+        return []
+    units: list[dict[str, Any]] = []
+    try:
+        with zipfile.ZipFile(input_path, "r") as zf:
+            namelist = zf.namelist()
+            opf_path = None
+            if "META-INF/container.xml" in namelist:
+                cdata = zf.read("META-INF/container.xml")
+                csoup = BeautifulSoup(cdata, "xml")
+                rf = csoup.find("rootfile")
+                if rf and rf.get("full-path"):
+                    cand = rf["full-path"].strip().replace("\\", "/")
+                    if cand in namelist:
+                        opf_path = cand
+            if not opf_path:
+                for n in namelist:
+                    if n.lower().endswith(".opf"):
+                        opf_path = n
+                        break
+            if not opf_path:
+                html_files = sorted(n for n in namelist if n.lower().endswith((".xhtml", ".html", ".htm")))
+                for idx, hf in enumerate(html_files):
+                    title = os.path.splitext(os.path.basename(hf))[0]
+                    units.append({"index": idx, "title": title, "kind": "chapter"})
+                return units
+
+            opf_dir = os.path.dirname(opf_path)
+            opf_soup = BeautifulSoup(zf.read(opf_path), "xml")
+            manifest = {}
+            for item in opf_soup.find_all("item"):
+                item_id = item.get("id")
+                href = item.get("href")
+                if item_id and href:
+                    manifest[item_id] = urllib.parse.unquote(href)
+
+            spine = opf_soup.find("spine")
+            spine_files: list[str] = []
+            if spine:
+                for itemref in spine.find_all("itemref"):
+                    idref = itemref.get("idref")
+                    if idref in manifest:
+                        href = manifest[idref]
+                        target_rel = os.path.normpath(os.path.join(opf_dir, href)).replace("\\", "/")
+                        if target_rel in namelist and target_rel not in spine_files:
+                            spine_files.append(target_rel)
+
+            if not spine_files:
+                spine_files = sorted(n for n in namelist if n.lower().endswith((".xhtml", ".html", ".htm")))
+
+            for idx, sf in enumerate(spine_files):
+                title = ""
+                try:
+                    with zf.open(sf) as f:
+                        header_bytes = f.read(4096)
+                    sample_soup = BeautifulSoup(header_bytes.decode("utf-8", errors="replace"), "html.parser")
+                    h = sample_soup.find(["h1", "h2", "h3", "title"])
+                    if h:
+                        title = h.get_text(" ", strip=True)
+                except Exception:
+                    pass
+                if not title:
+                    title = os.path.splitext(os.path.basename(sf))[0]
+                units.append({"index": idx, "title": title, "kind": "chapter"})
+    except Exception as exc:
+        _log_event(f"[epub] Erro ao listar capítulos: {exc}")
+    return units
 
 
 def _read_spine_order(temp_dir: str) -> list[str]:

@@ -6,7 +6,7 @@ import html
 import os
 import re
 from collections import Counter
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import pymupdf as fitz
 
@@ -163,6 +163,19 @@ def _safe_expand_rect(rect: fitz.Rect, page_rect: fitz.Rect, all_rects: list[fit
         if candidate.intersects(other) and not rect.intersects(other):
             return fitz.Rect(rect)
     return candidate
+
+
+def list_pdf_units(input_path: str) -> list[dict[str, Any]]:
+    """List pages in a PDF file."""
+    if not os.path.exists(input_path):
+        return []
+    try:
+        doc = fitz.open(input_path)
+        total = len(doc)
+        doc.close()
+        return [{"index": i, "title": f"Página {i + 1}", "kind": "page"} for i in range(total)]
+    except Exception:
+        return []
 
 
 def translate_pdf(

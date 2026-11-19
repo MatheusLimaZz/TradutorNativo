@@ -15,6 +15,7 @@ from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -29,14 +30,16 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QRadioButton,
     QScrollArea,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from job_store import JobStore
 from mobi_processor import find_ebook_convert
-from pipeline import SUPPORTED_EXTENSIONS, translate_book
+from pipeline import SUPPORTED_EXTENSIONS, list_book_units, translate_book
 from translator_engine import (
     LMStudioTranslator,
     OllamaTranslator,
@@ -221,9 +224,15 @@ def save_settings(updates: dict[str, Any]) -> None:
         pass
 
 
-def resolve_clean_output_path(output_dir: str, stem: str, out_ext: str) -> str:
+def resolve_clean_output_path(
+    output_dir: str,
+    stem: str,
+    out_ext: str,
+    chapter_range: Optional[tuple[int, int]] = None,
+) -> str:
     os.makedirs(output_dir, exist_ok=True)
-    candidate = os.path.join(output_dir, f"{stem}_traduzido{out_ext}")
+    suffix = f"_cap{chapter_range[0]}-{chapter_range[1]}" if chapter_range else ""
+    candidate = os.path.join(output_dir, f"{stem}_traduzido{suffix}{out_ext}")
     if not os.path.exists(candidate):
         return candidate
     try:
@@ -233,7 +242,7 @@ def resolve_clean_output_path(output_dir: str, stem: str, out_ext: str) -> str:
         pass
     counter = 1
     while True:
-        alt = os.path.join(output_dir, f"{stem}_traduzido_{counter}{out_ext}")
+        alt = os.path.join(output_dir, f"{stem}_traduzido{suffix}_{counter}{out_ext}")
         if not os.path.exists(alt):
             return alt
         try:
@@ -645,7 +654,43 @@ class MainWindow(QMainWindow):
         )
         cfg_grid.addWidget(self.glossary_edit, 3, 1, 1, 3)
 
-        cfg_grid.addWidget(QLabel("Salvar livros em:"), 4, 0)
+        cfg_grid.addWidget(QLabel("Intervalo:"), 4, 0)
+        range_row = QHBoxLayout()
+        self.range_group = QButtonGroup(self)
+        self.radio_entire_book = QRadioButton("Livro inteiro")
+        self.radio_entire_book.setChecked(True)
+        self.radio_range_book = QRadioButton("Do capítulo/pág:")
+        self.range_group.addButton(self.radio_entire_book)
+        self.range_group.addButton(self.radio_range_book)
+
+        self.spin_range_start = QSpinBox()
+        self.spin_range_start.setRange(1, 9999)
+        self.spin_range_start.setValue(1)
+        self.spin_range_start.setEnabled(False)
+
+        self.lbl_range_to = QLabel("ao:")
+        self.lbl_range_to.setEnabled(False)
+
+        self.spin_range_end = QSpinBox()
+        self.spin_range_end.setRange(1, 9999)
+        self.spin_range_end.setValue(1)
+        self.spin_range_end.setEnabled(False)
+
+        self.lbl_units_info = QLabel("")
+        self.lbl_units_info.setStyleSheet("color: #64748b; font-size: 11px;")
+
+        self.radio_range_book.toggled.connect(self._on_range_toggled)
+
+        range_row.addWidget(self.radio_entire_book)
+        range_row.addWidget(self.radio_range_book)
+        range_row.addWidget(self.spin_range_start)
+        range_row.addWidget(self.lbl_range_to)
+        range_row.addWidget(self.spin_range_end)
+        range_row.addWidget(self.lbl_units_info)
+        range_row.addStretch(1)
+        cfg_grid.addLayout(range_row, 4, 1, 1, 3)
+
+        cfg_grid.addWidget(QLabel("Salvar livros em:"), 5, 0)
         out_row = QHBoxLayout()
         self.output_dir_edit = QLineEdit(DEFAULT_OUTPUT_DIR)
         self.output_dir_edit.editingFinished.connect(self._persist_output_dir)
@@ -656,7 +701,7 @@ class MainWindow(QMainWindow):
         out_row.addWidget(self.output_dir_edit, 1)
         out_row.addWidget(self.btn_pick_dir)
         out_row.addWidget(self.btn_open_dir)
-        cfg_grid.addLayout(out_row, 4, 1, 1, 3)
+        cfg_grid.addLayout(out_row, 5, 1, 1, 3)
 
         btn_start_row = QHBoxLayout()
         self.btn_start = QPushButton("Iniciar Tradução")
@@ -664,7 +709,7 @@ class MainWindow(QMainWindow):
         self.btn_start.clicked.connect(self._start_translation)
         btn_start_row.addWidget(self.btn_start)
         btn_start_row.addStretch(1)
-        cfg_grid.addLayout(btn_start_row, 5, 0, 1, 4)
+        cfg_grid.addLayout(btn_start_row, 6, 0, 1, 4)
 
         root_layout.addWidget(cfg_group)
 
@@ -775,6 +820,11 @@ class MainWindow(QMainWindow):
         if chosen:
             self._set_input_file(chosen)
 
+    def _on_range_toggled(self, checked: bool) -> None:
+        self.spin_range_start.setEnabled(checked)
+        self.lbl_range_to.setEnabled(checked)
+        self.spin_range_end.setEnabled(checked)
+
     def _set_input_file(self, path: str) -> None:
         if not os.path.exists(path):
             return
@@ -783,6 +833,19 @@ class MainWindow(QMainWindow):
         self.lbl_selected_file.setText(
             f"Selecionado: {os.path.basename(self.selected_input_path)} ({mb:.2f} MB)"
         )
+        try:
+            units = list_book_units(self.selected_input_path)
+            if units:
+                total = len(units)
+                self.spin_range_start.setRange(1, total)
+                self.spin_range_end.setRange(1, total)
+                self.spin_range_start.setValue(1)
+                self.spin_range_end.setValue(total)
+                self.lbl_units_info.setText(f"(Total detectado: {total} unidades)")
+            else:
+                self.lbl_units_info.setText("(Contagem disponível após iniciar)")
+        except Exception:
+            self.lbl_units_info.setText("")
 
     def refresh_status(self) -> None:
         if self.status_worker and self.status_worker.isRunning():
@@ -928,13 +991,21 @@ class MainWindow(QMainWindow):
             if not model_name:
                 model_name = st["models"][0] if st["models"] else "local-model"
 
+        chapter_range = None
+        if self.radio_range_book.isChecked():
+            st_val = self.spin_range_start.value()
+            en_val = self.spin_range_end.value()
+            if st_val > en_val:
+                st_val, en_val = en_val, st_val
+            chapter_range = (st_val, en_val)
+
         out_dir = self._persist_output_dir()
         base = os.path.basename(self.selected_input_path)
         stem, ext = os.path.splitext(base)
         ext = ext.lower()
         mobi_fmt = self.mobi_combo.currentData()
         out_ext = ext if ext not in (".mobi", ".azw3") else f".{mobi_fmt}"
-        output_path = resolve_clean_output_path(out_dir, stem, out_ext)
+        output_path = resolve_clean_output_path(out_dir, stem, out_ext, chapter_range=chapter_range)
 
         settings = {
             "engine": engine,
@@ -947,6 +1018,7 @@ class MainWindow(QMainWindow):
             "mobi_output_format": mobi_fmt,
             "bilingual": self.bilingual_check.isChecked(),
             "glossary": self.glossary_edit.toPlainText(),
+            "chapter_range": chapter_range,
         }
 
         self.btn_start.setEnabled(False)

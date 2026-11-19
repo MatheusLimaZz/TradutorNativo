@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from epub_processor import translate_epub
 from job_store import JobStore
@@ -12,6 +12,18 @@ from pdf_processor import translate_pdf
 from translator_engine import BaseTranslator
 
 SUPPORTED_EXTENSIONS = {".epub", ".pdf", ".mobi", ".azw3"}
+
+
+def list_book_units(input_path: str) -> list[dict[str, Any]]:
+    """Inspect book units (chapters for EPUB, pages for PDF)."""
+    ext = os.path.splitext(input_path)[1].lower()
+    if ext == ".epub":
+        from epub_processor import list_epub_units
+        return list_epub_units(input_path)
+    if ext == ".pdf":
+        from pdf_processor import list_pdf_units
+        return list_pdf_units(input_path)
+    return []
 
 
 def translate_book(
