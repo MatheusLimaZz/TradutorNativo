@@ -1,0 +1,325 @@
+"""Comprehensive verification suite for book_translator."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+import zipfile
+from unittest.mock import patch
+
+import pymupdf as fitz
+from bs4 import BeautifulSoup
+
+import native_app
+from epub_processor import protect_inline_tags, restore_inline_tags, translate_epub
+from mobi_processor import find_ebook_convert, translate_mobi
+from pdf_processor import translate_pdf
+from pipeline import translate_book
+from translator_engine import (
+    BaseTranslator,
+    GoogleBatchTranslator,
+    LMStudioTranslator,
+    OllamaTranslator,
+    TranslationCache,
+)
+
+
+class MockTranslator(BaseTranslator):
+    """Deterministic translator preserving <tN> / <brN/> inline tags for structure verification."""
+
+    engine_name = "mock"
+
+    def _translate_uncached(
+        self,
+        items,
+        cancel_check=None,
+        batch_progress_cb=None,
+        on_batch_translated=None,
+    ):
+        out = []
+        for idx, item in enumerate(items):
+            if cancel_check and cancel_check():
+                raise RuntimeError("cancelled")
+            # Simple deterministic translation keeping <tN>...</tN> intact
+            translated = item.replace("Hello", "Olá").replace("world", "mundo").replace("Chapter", "Capítulo")
+            if translated == item:
+                translated = f"[PT-BR] {item}"
+            out.append(translated)
+            if batch_progress_cb:
+                batch_progress_cb(idx + 1, len(items))
+        if on_batch_translated:
+            on_batch_translated(items, out)
+        return out
+
+
+def create_sample_epub(path: str) -> None:
+    container_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+        '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+        '</container>'
+    )
+    opf_xml = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="BookId">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        '<dc:title>Sample Book</dc:title>'
+        '<dc:creator>Test Author</dc:creator>'
+        '<dc:language>en</dc:language>'
+        '</metadata>'
+        '<manifest>'
+        '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>'
+        '<item id="css" href="styles.css" media-type="text/css"/>'
+        '<item id="ch1" href="chap1.xhtml" media-type="application/xhtml+xml"/>'
+        '<item id="ch2" href="chap2.xhtml" media-type="application/xhtml+xml"/>'
+        '</manifest>'
+        '<spine toc="ncx"><itemref idref="ch1"/><itemref idref="ch2"/></spine>'
+        '</package>'
+    )
+    ncx_xml = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">'
+        '<navMap>'
+        '<navPoint id="np1" playOrder="1"><navLabel><text>Chapter 1</text></navLabel><content src="chap1.xhtml"/></navPoint>'
+        '<navPoint id="np2" playOrder="2"><navLabel><text>Chapter 2</text></navLabel><content src="chap2.xhtml"/></navPoint>'
+        '</navMap>'
+        '</ncx>'
+    )
+    css = "body { font-family: serif; } .hl { color: #b91c1c; }"
+    ch1 = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en">'
+        '<head><title>Chapter 1</title><link rel="stylesheet" href="styles.css" type="text/css"/></head>'
+        '<body>'
+        '<h1>Chapter 1: Awakening</h1>'
+        '<p class="lead">Hello <em class="hl">world</em>, this is <strong>important</strong> text.</p>'
+        '<p>12345</p>'
+        '</body></html>'
+    )
+    ch2 = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en">'
+        '<head><title>Chapter 2</title><link rel="stylesheet" href="styles.css" type="text/css"/></head>'
+        '<body>'
+        '<h1>Chapter 2: Journey</h1>'
+        '<blockquote>A wise quote <span class="hl">preserved</span> across lines.</blockquote>'
+        '</body></html>'
+    )
+
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        zf.writestr("META-INF/container.xml", container_xml, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/content.opf", opf_xml, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/toc.ncx", ncx_xml, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/styles.css", css, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/chap1.xhtml", ch1, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/chap2.xhtml", ch2, compress_type=zipfile.ZIP_DEFLATED)
+
+
+def create_sample_pdf(path: str) -> None:
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    # Draw colored vector shapes (must remain intact after translation)
+    page.draw_rect(fitz.Rect(45, 130, 545, 220), color=(0.1, 0.3, 0.7), fill=(0.92, 0.96, 1.0), width=1.5)
+    page.draw_circle(fitz.Point(500, 340), 35, color=(0.8, 0.2, 0.2), fill=(0.98, 0.9, 0.9))
+
+    page.insert_text(fitz.Point(50, 75), "Chapter 1: Title In PDF", fontsize=20, color=(0.1, 0.1, 0.1))
+    page.insert_textbox(
+        fitz.Rect(55, 140, 535, 210),
+        "Hello world! This paragraph sits inside a shaded blue box and should stay readable.",
+        fontsize=12,
+        color=(0.0, 0.15, 0.4),
+    )
+    page.insert_textbox(
+        fitz.Rect(50, 250, 420, 320),
+        "Soft hyphenated words like inter-\nnational should be joined cleanly before translation.",
+        fontsize=11,
+        color=(0, 0, 0),
+    )
+    doc.save(path)
+    doc.close()
+
+
+class BookTranslatorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="bt_test_")
+        self.cache = TranslationCache(os.path.join(self.tmpdir, "test_cache.db"))
+        self.translator = MockTranslator(target_lang="Português do Brasil", cache=self.cache)
+
+    def tearDown(self) -> None:
+        self.cache._conn.close()
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_epub_translation_and_bilingual(self) -> None:
+        in_epub = os.path.join(self.tmpdir, "sample.epub")
+        out_epub = os.path.join(self.tmpdir, "sample_pt.epub")
+        out_bi = os.path.join(self.tmpdir, "sample_bi.epub")
+        create_sample_epub(in_epub)
+
+        translate_epub(in_epub, out_epub, self.translator, bilingual=False)
+        self.assertTrue(os.path.exists(out_epub))
+
+        with zipfile.ZipFile(out_epub, "r") as zf:
+            names = zf.namelist()
+            self.assertEqual(names[0], "mimetype")
+            info = zf.getinfo("mimetype")
+            self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
+            self.assertIn("OEBPS/styles.css", names)
+
+            ch1_soup = BeautifulSoup(zf.read("OEBPS/chap1.xhtml").decode("utf-8"), "xml")
+            p_lead = ch1_soup.find("p", class_="lead")
+            self.assertIsNotNone(p_lead)
+            em_tag = p_lead.find("em", class_="hl")
+            strong_tag = p_lead.find("strong")
+            self.assertIsNotNone(em_tag)
+            self.assertIsNotNone(strong_tag)
+            self.assertIn("Olá", p_lead.get_text())
+            self.assertIn("mundo", em_tag.get_text())
+
+            ncx_soup = BeautifulSoup(zf.read("OEBPS/toc.ncx").decode("utf-8"), "xml")
+            nav_texts = [t.get_text() for t in ncx_soup.find_all("text")]
+            self.assertTrue(any("Capítulo 1" in t for t in nav_texts))
+
+            opf_soup = BeautifulSoup(zf.read("OEBPS/content.opf").decode("utf-8"), "xml")
+            self.assertEqual(opf_soup.find("dc:language").get_text(), "pt-BR")
+
+        # Verify cache populated
+        self.assertGreater(self.cache.count(), 0)
+
+        # Verify bilingual mode
+        translate_epub(in_epub, out_bi, self.translator, bilingual=True)
+        with zipfile.ZipFile(out_bi, "r") as zf:
+            ch1_bi = BeautifulSoup(zf.read("OEBPS/chap1.xhtml").decode("utf-8"), "xml")
+            self.assertIsNotNone(ch1_bi.find("div", class_="orig-text"))
+
+    def test_restore_inline_tags_preserves_dropped_outer_anchor(self) -> None:
+        soup = BeautifulSoup('<li><a href="ch001.xhtml">Chapter 1: Forged</a></li>', "xml")
+        li = soup.find("li")
+        serialized, tag_map = protect_inline_tags(li)
+        self.assertEqual(serialized, "<t0>Chapter 1: Forged</t0>")
+        # Simulate translator stripping outer <t0>...</t0>
+        nodes = restore_inline_tags(li, "Capítulo 1: Forjado", tag_map, soup)
+        li.clear()
+        for n in nodes:
+            li.append(n)
+        a_tag = li.find("a")
+        self.assertIsNotNone(a_tag)
+        self.assertEqual(a_tag.get("href"), "ch001.xhtml")
+        self.assertEqual(a_tag.get_text(), "Capítulo 1: Forjado")
+
+    def test_pdf_translation_preserves_graphics_and_accents(self) -> None:
+        in_pdf = os.path.join(self.tmpdir, "sample.pdf")
+        out_pdf = os.path.join(self.tmpdir, "sample_pt.pdf")
+        create_sample_pdf(in_pdf)
+
+        translate_pdf(in_pdf, out_pdf, self.translator, bilingual=False)
+        self.assertTrue(os.path.exists(out_pdf))
+
+        doc = fitz.open(out_pdf)
+        page = doc[0]
+        extracted = page.get_text("text")
+        drawings = page.get_drawings()
+        doc.close()
+
+        self.assertIn("Capítulo 1", extracted)
+        self.assertIn("Olá mundo", extracted)
+        self.assertIn("international", extracted)
+        self.assertGreaterEqual(len(drawings), 2, "Vector drawings should remain intact after redaction")
+
+    def test_mobi_translation_via_calibre(self) -> None:
+        ebook_convert = find_ebook_convert()
+        if not ebook_convert:
+            self.skipTest("Calibre ebook-convert not installed")
+
+        in_epub = os.path.join(self.tmpdir, "src.epub")
+        in_mobi = os.path.join(self.tmpdir, "src.mobi")
+        out_mobi = os.path.join(self.tmpdir, "out.mobi")
+        create_sample_epub(in_epub)
+
+        subprocess.run([ebook_convert, in_epub, in_mobi], check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        result_path = translate_mobi(in_mobi, out_mobi, self.translator, output_format="mobi")
+        self.assertTrue(os.path.exists(result_path))
+        self.assertTrue(result_path.endswith(".mobi"))
+        self.assertGreater(os.path.getsize(result_path), 1000)
+
+    def test_ollama_batch_parsing_and_fallback(self) -> None:
+        ollama = OllamaTranslator(model="qwen2.5:7b", cache=self.cache)
+        calls = []
+
+        def fake_chat(system_prompt, user_prompt):
+            calls.append(user_prompt)
+            if '<seg id="0">' in user_prompt:
+                # Deliberately omit seg 1 to exercise single-segment automatic fallback
+                return '<seg id="0">Primeira frase <t0>negrito</t0>.</seg>'
+            return "Segunda frase recuperada."
+
+        with patch.object(ollama, "_call_chat", side_effect=fake_chat):
+            res = ollama.translate_batch(["First sentence <t0>bold</t0>.", "Second sentence."])
+
+        self.assertEqual(res[0], "Primeira frase <t0>negrito</t0>.")
+        self.assertEqual(res[1], "Segunda frase recuperada.")
+        self.assertEqual(len(calls), 2)
+
+    def test_lmstudio_chat_payload_and_status(self) -> None:
+        lms = LMStudioTranslator(model="qwen2.5-7b-instruct", base_url="http://localhost:1234", cache=self.cache)
+        captured = {}
+
+        class FakeResp:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"choices": [{"message": {"content": '<seg id="0">Olá LM Studio.</seg>'}}]}
+
+        def fake_post(url, json=None, timeout=None):
+            captured["url"] = url
+            captured["json"] = json
+            return FakeResp()
+
+        with patch("translator_engine.requests.post", side_effect=fake_post):
+            out = lms.translate_batch(["Hello LM Studio."])
+
+        self.assertEqual(captured["url"], "http://localhost:1234/v1/chat/completions")
+        self.assertEqual(captured["json"]["model"], "qwen2.5-7b-instruct")
+        self.assertEqual(out, ["Olá LM Studio."])
+
+    def test_google_skips_caching_untranslated_fallback(self) -> None:
+        gt = GoogleBatchTranslator(source_lang="en", target_lang="pt", cache=self.cache)
+        long_text = "This long English sentence was not translated because of rate limit."
+        with patch.object(gt, "_request_google", return_value=long_text):
+            out = gt.translate_batch([long_text])
+        self.assertEqual(out, [long_text])
+        self.assertEqual(self.cache.count(), 0)
+
+    def test_native_settings_persistence_and_pipeline(self) -> None:
+        custom_out = os.path.join(self.tmpdir, "meus_livros_traduzidos")
+        custom_settings = os.path.join(self.tmpdir, "settings.json")
+        in_epub = os.path.join(self.tmpdir, "native_book.epub")
+        create_sample_epub(in_epub)
+
+        with patch.object(native_app, "SETTINGS_PATH", custom_settings):
+            native_app.save_settings({"output_dir": custom_out})
+            loaded = native_app.load_settings()
+            self.assertEqual(loaded["output_dir"], custom_out)
+
+            out_path = native_app.resolve_clean_output_path(custom_out, "native_book", ".epub")
+            self.assertEqual(
+                os.path.abspath(out_path),
+                os.path.join(os.path.abspath(custom_out), "native_book_traduzido.epub"),
+            )
+
+            result = translate_book(
+                input_path=in_epub,
+                output_path=out_path,
+                translator=self.translator,
+                bilingual=False,
+            )
+            self.assertTrue(os.path.exists(result))
+            self.assertGreater(os.path.getsize(result), 500)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

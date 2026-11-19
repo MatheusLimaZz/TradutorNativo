@@ -1,0 +1,1046 @@
+"""100% Native Qt 6 (PySide6) Desktop Application for Book Translator (EPUB, PDF, MOBI/AZW3)."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Optional
+
+from PySide6.QtCore import QObject, Qt, QThread, Signal
+from PySide6.QtGui import QDragEnterEvent, QDropEvent
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from mobi_processor import find_ebook_convert
+from pipeline import SUPPORTED_EXTENSIONS, translate_book
+from translator_engine import (
+    LMStudioTranslator,
+    OllamaTranslator,
+    TranslationCache,
+    TranslationCancelled,
+    build_translator,
+)
+
+APP_DIR = (
+    os.path.dirname(sys.executable)
+    if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
+DEFAULT_OUTPUT_DIR = os.path.join(APP_DIR, "outputs")
+SETTINGS_PATH = os.path.join(APP_DIR, "settings.json")
+os.makedirs(DEFAULT_OUTPUT_DIR, exist_ok=True)
+
+
+DARK_STYLESHEET = """
+QMainWindow, QWidget#scrollContent {
+    background-color: #0f172a;
+    color: #f1f5f9;
+    font-family: "Segoe UI", sans-serif;
+    font-size: 13px;
+}
+QScrollArea {
+    border: none;
+    background-color: #0f172a;
+}
+QGroupBox {
+    background-color: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 10px;
+    margin-top: 14px;
+    padding: 16px 14px 12px 14px;
+    font-weight: 600;
+    color: #e2e8f0;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 12px;
+    padding: 0 6px;
+    color: #38bdf8;
+    font-size: 13px;
+}
+QLabel {
+    color: #cbd5e1;
+}
+QLabel#titleLabel {
+    font-size: 20px;
+    font-weight: 700;
+    color: #f8fafc;
+}
+QLabel#subtitleLabel {
+    font-size: 12px;
+    color: #94a3b8;
+}
+QLabel.badge {
+    background-color: #162032;
+    border: 1px solid #334155;
+    border-radius: 12px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QFrame#dropZone {
+    background-color: #162032;
+    border: 2px dashed #475569;
+    border-radius: 10px;
+    padding: 16px;
+}
+QFrame#dropZone[dragActive="true"] {
+    border-color: #38bdf8;
+    background-color: #172a45;
+}
+QLineEdit, QComboBox, QPlainTextEdit {
+    background-color: #0f172a;
+    color: #f1f5f9;
+    border: 1px solid #334155;
+    border-radius: 7px;
+    padding: 6px 10px;
+    selection-background-color: #0284c7;
+}
+QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus {
+    border-color: #38bdf8;
+}
+QComboBox::drop-down {
+    border: none;
+    width: 24px;
+}
+QComboBox QAbstractItemView {
+    background-color: #1e293b;
+    color: #f1f5f9;
+    border: 1px solid #334155;
+    selection-background-color: #0284c7;
+}
+QPushButton {
+    background-color: #162032;
+    color: #f1f5f9;
+    border: 1px solid #334155;
+    border-radius: 7px;
+    padding: 7px 14px;
+    font-weight: 600;
+}
+QPushButton:hover:enabled {
+    border-color: #38bdf8;
+    background-color: #1e293b;
+}
+QPushButton:disabled {
+    opacity: 0.45;
+    color: #64748b;
+}
+QPushButton#btnPrimary {
+    background-color: #38bdf8;
+    color: #082f49;
+    border: none;
+    padding: 9px 18px;
+    font-size: 14px;
+}
+QPushButton#btnPrimary:hover:enabled {
+    background-color: #0ea5e9;
+}
+QPushButton#btnSuccess {
+    background-color: #22c55e;
+    color: #052e16;
+    border: none;
+}
+QPushButton#btnSuccess:hover:enabled {
+    background-color: #16a34a;
+}
+QPushButton#btnDanger {
+    background-color: #451a1a;
+    color: #fca5a5;
+    border: 1px solid #991b1b;
+}
+QPushButton#btnDanger:hover:enabled {
+    background-color: #7f1d1d;
+}
+QCheckBox {
+    color: #e2e8f0;
+    spacing: 8px;
+}
+QProgressBar {
+    background-color: #0f172a;
+    border: 1px solid #334155;
+    border-radius: 7px;
+    height: 18px;
+    text-align: center;
+    color: #f8fafc;
+    font-weight: 600;
+}
+QProgressBar::chunk {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0ea5e9, stop:0.6 #38bdf8, stop:1 #22c55e);
+    border-radius: 6px;
+}
+"""
+
+
+def load_settings() -> dict[str, Any]:
+    data: dict[str, Any] = {"output_dir": DEFAULT_OUTPUT_DIR}
+    if os.path.exists(SETTINGS_PATH):
+        try:
+            with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                data.update(loaded)
+        except Exception:
+            pass
+    if not data.get("output_dir"):
+        data["output_dir"] = DEFAULT_OUTPUT_DIR
+    return data
+
+
+def save_settings(updates: dict[str, Any]) -> None:
+    data = load_settings()
+    data.update(updates)
+    try:
+        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def resolve_clean_output_path(output_dir: str, stem: str, out_ext: str) -> str:
+    os.makedirs(output_dir, exist_ok=True)
+    candidate = os.path.join(output_dir, f"{stem}_traduzido{out_ext}")
+    if not os.path.exists(candidate):
+        return candidate
+    try:
+        with open(candidate, "r+b"):
+            return candidate
+    except OSError:
+        pass
+    counter = 1
+    while True:
+        alt = os.path.join(output_dir, f"{stem}_traduzido_{counter}{out_ext}")
+        if not os.path.exists(alt):
+            return alt
+        try:
+            with open(alt, "r+b"):
+                return alt
+        except OSError:
+            counter += 1
+
+
+def format_duration(seconds: float) -> str:
+    secs = max(0, int(seconds))
+    mins, rem = divmod(secs, 60)
+    hours, mins = divmod(mins, 60)
+    if hours > 0:
+        return f"{hours}h {mins:02d}m {rem:02d}s"
+    if mins > 0:
+        return f"{mins}m {rem:02d}s"
+    return f"{rem}s"
+
+
+class StatusWorker(QObject):
+    status_ready = Signal(dict)
+
+    def __init__(self, ollama_url: str, lmstudio_url: str, cache: TranslationCache) -> None:
+        super().__init__()
+        self.ollama_url = ollama_url
+        self.lmstudio_url = lmstudio_url
+        self.cache = cache
+        self._running = False
+
+    def isRunning(self) -> bool:
+        return self._running
+
+    def start(self) -> None:
+        self._running = True
+        t = threading.Thread(target=self.run, daemon=True)
+        t.start()
+
+    def run(self) -> None:
+        try:
+            ollama_info = OllamaTranslator.check_status(self.ollama_url)
+            lmstudio_info = LMStudioTranslator.check_status(self.lmstudio_url)
+            ebook_convert = find_ebook_convert()
+            cache_count = self.cache.count()
+            self.status_ready.emit(
+                {
+                    "ollama": ollama_info,
+                    "lmstudio": lmstudio_info,
+                    "calibre_found": bool(ebook_convert),
+                    "cache_segments": cache_count,
+                }
+            )
+        finally:
+            self._running = False
+
+
+class OllamaPullWorker(QObject):
+    progress_update = Signal(str, int)
+    pull_finished = Signal(bool, str)
+
+    def __init__(self, base_url: str, model_name: str) -> None:
+        super().__init__()
+        self.base_url = base_url
+        self.model_name = model_name
+        self._running = False
+
+    def isRunning(self) -> bool:
+        return self._running
+
+    def start(self) -> None:
+        self._running = True
+        t = threading.Thread(target=self.run, daemon=True)
+        t.start()
+
+    def run(self) -> None:
+        try:
+            last_pct = 0
+            for evt in OllamaTranslator.pull_model_stream(self.base_url, self.model_name):
+                if evt.get("error"):
+                    self.pull_finished.emit(False, str(evt["error"]))
+                    return
+                status_text = evt.get("status", "Baixando...")
+                total = evt.get("total") or 0
+                completed = evt.get("completed") or 0
+                if total > 0:
+                    last_pct = max(0, min(100, int((completed / total) * 100)))
+                self.progress_update.emit(status_text, last_pct)
+            self.pull_finished.emit(True, f"Modelo {self.model_name} instalado e pronto!")
+        except Exception as exc:
+            self.pull_finished.emit(False, f"Erro ao baixar {self.model_name}: {exc}")
+        finally:
+            self._running = False
+
+
+class TranslationWorker(QThread):
+    progress_changed = Signal(int, int, str)
+    log_added = Signal(str)
+    finished_ok = Signal(str)
+    cancelled = Signal()
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        input_path: str,
+        output_path: str,
+        settings: dict[str, Any],
+        cache: TranslationCache,
+    ) -> None:
+        super().__init__()
+        self.input_path = input_path
+        self.output_path = output_path
+        self.settings = settings
+        self.cache = cache
+        self.cancel_event = threading.Event()
+        self._last_log_msg = ""
+
+    def request_cancel(self) -> None:
+        self.cancel_event.set()
+
+    def _emit_log(self, msg: str) -> None:
+        if msg == self._last_log_msg:
+            return
+        self._last_log_msg = msg
+        ts = time.strftime("%H:%M:%S")
+        self.log_added.emit(f"[{ts}] {msg}")
+
+    def run(self) -> None:
+        try:
+            self._emit_log(f"Iniciando tradução com motor '{self.settings['engine']}'...")
+            translator = build_translator(
+                engine=self.settings["engine"],
+                source_lang=self.settings["source_lang"],
+                target_lang=self.settings["target_lang"],
+                ollama_url=self.settings["ollama_url"],
+                ollama_model=self.settings["ollama_model"],
+                lmstudio_url=self.settings["lmstudio_url"],
+                lmstudio_model=self.settings["lmstudio_model"],
+                glossary=self.settings["glossary"],
+                cache=self.cache,
+            )
+
+            def _on_progress(current: int, total: int, message: str) -> None:
+                self.progress_changed.emit(int(current), max(1, int(total)), message)
+                self._emit_log(message)
+
+            final_path = translate_book(
+                input_path=self.input_path,
+                output_path=self.output_path,
+                translator=translator,
+                bilingual=self.settings["bilingual"],
+                mobi_output_format=self.settings["mobi_output_format"],
+                progress_callback=_on_progress,
+                cancel_check=self.cancel_event.is_set,
+            )
+
+            self._emit_log(f"Concluído! Arquivo salvo em: {final_path}")
+            self.finished_ok.emit(final_path)
+
+        except TranslationCancelled:
+            self._emit_log("Tradução pausada/cancelada. Todo o progresso já feito foi salvo no cache.")
+            self.cancelled.emit()
+        except Exception as exc:
+            self._emit_log(f"ERRO: {exc}")
+            self.failed.emit(str(exc))
+
+
+class DropZoneFrame(QFrame):
+    file_dropped = Signal(str)
+    clicked = Signal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("dropZone")
+        self.setAcceptDrops(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.isLocalFile():
+                    ext = os.path.splitext(url.toLocalFile())[1].lower()
+                    if ext in SUPPORTED_EXTENSIONS:
+                        self.setProperty("dragActive", True)
+                        self.style().unpolish(self)
+                        self.style().polish(self)
+                        event.acceptProposedAction()
+                        return
+        event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:
+        self.setProperty("dragActive", False)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        self.setProperty("dragActive", False)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        for url in event.mimeData().urls():
+            if url.isLocalFile():
+                fpath = url.toLocalFile()
+                if os.path.splitext(fpath)[1].lower() in SUPPORTED_EXTENSIONS:
+                    self.file_dropped.emit(fpath)
+                    event.acceptProposedAction()
+                    return
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("Tradutor de Livros (Nativo) — EPUB, PDF e MOBI")
+        self.resize(980, 820)
+        self.setMinimumSize(780, 620)
+        self.setAcceptDrops(True)
+
+        self.cache = TranslationCache()
+        self.selected_input_path: Optional[str] = None
+        self.last_output_path: Optional[str] = None
+        self.ollama_models: list[str] = []
+        self.lmstudio_models: list[str] = []
+        self.status_worker: Optional[StatusWorker] = None
+        self.pull_worker: Optional[OllamaPullWorker] = None
+        self.trans_worker: Optional[TranslationWorker] = None
+        self.trans_started_at: float = 0.0
+
+        self._build_ui()
+        self._load_saved_settings()
+        self._on_engine_changed()
+        self.refresh_status()
+
+    def _build_ui(self) -> None:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        container = QWidget()
+        container.setObjectName("scrollContent")
+        root_layout = QVBoxLayout(container)
+        root_layout.setContentsMargins(18, 16, 18, 22)
+        root_layout.setSpacing(12)
+
+        # Header
+        header_row = QHBoxLayout()
+        title_col = QVBoxLayout()
+        title_lbl = QLabel("Tradutor de Livros — EPUB, PDF e MOBI")
+        title_lbl.setObjectName("titleLabel")
+        sub_lbl = QLabel(
+            "App Desktop 100% Nativo • Preserva formatação, imagens e layout • Google 8x Paralelo, Ollama & LM Studio"
+        )
+        sub_lbl.setObjectName("subtitleLabel")
+        title_col.addWidget(title_lbl)
+        title_col.addWidget(sub_lbl)
+        header_row.addLayout(title_col, 1)
+
+        self.btn_open_out_top = QPushButton("Abrir Pasta de Saída")
+        self.btn_open_out_top.clicked.connect(lambda: self._open_in_explorer(self.output_dir_edit.text().strip()))
+        header_row.addWidget(self.btn_open_out_top)
+        root_layout.addLayout(header_row)
+
+        # Status Group
+        status_group = QGroupBox("Status do Sistema, Ollama & LM Studio")
+        status_layout = QVBoxLayout(status_group)
+        status_layout.setSpacing(10)
+
+        badges_row = QHBoxLayout()
+        self.lbl_ollama_badge = QLabel("● Ollama: verificando...")
+        self.lbl_ollama_badge.setProperty("class", "badge")
+        self.lbl_lmstudio_badge = QLabel("● LM Studio: verificando...")
+        self.lbl_lmstudio_badge.setProperty("class", "badge")
+        self.lbl_calibre_badge = QLabel("● Calibre: verificando...")
+        self.lbl_calibre_badge.setProperty("class", "badge")
+        self.lbl_cache_badge = QLabel("Cache: 0 segmentos")
+        self.lbl_cache_badge.setProperty("class", "badge")
+
+        badges_row.addWidget(self.lbl_ollama_badge)
+        badges_row.addWidget(self.lbl_lmstudio_badge)
+        badges_row.addWidget(self.lbl_calibre_badge)
+        badges_row.addWidget(self.lbl_cache_badge)
+        badges_row.addStretch(1)
+
+        self.btn_refresh = QPushButton("Atualizar Status")
+        self.btn_refresh.clicked.connect(self.refresh_status)
+        self.btn_clear_cache = QPushButton("Limpar Cache")
+        self.btn_clear_cache.clicked.connect(self._clear_cache)
+        badges_row.addWidget(self.btn_refresh)
+        badges_row.addWidget(self.btn_clear_cache)
+        status_layout.addLayout(badges_row)
+
+        urls_grid = QGridLayout()
+        urls_grid.addWidget(QLabel("URL do Ollama:"), 0, 0)
+        self.ollama_url_edit = QLineEdit(OllamaTranslator.DEFAULT_URL)
+        urls_grid.addWidget(self.ollama_url_edit, 0, 1)
+
+        urls_grid.addWidget(QLabel("URL do LM Studio:"), 0, 2)
+        self.lmstudio_url_edit = QLineEdit(LMStudioTranslator.DEFAULT_URL)
+        urls_grid.addWidget(self.lmstudio_url_edit, 0, 3)
+
+        urls_grid.addWidget(QLabel("Baixar no Ollama:"), 1, 0)
+        self.pull_combo = QComboBox()
+        self.pull_combo.addItem("gemma3:4b (Recomendado RTX 3050 ~3.3 GB)", "gemma3:4b")
+        self.pull_combo.addItem("qwen2.5:7b (Máxima qualidade ~4.7 GB)", "qwen2.5:7b")
+        self.pull_combo.addItem("llama3.2:3b (Ultra leve ~2.0 GB)", "llama3.2:3b")
+        urls_grid.addWidget(self.pull_combo, 1, 1, 1, 2)
+
+        self.btn_pull = QPushButton("Baixar Modelo")
+        self.btn_pull.clicked.connect(self._pull_ollama_model)
+        urls_grid.addWidget(self.btn_pull, 1, 3)
+
+        self.lbl_pull_status = QLabel("")
+        self.lbl_pull_status.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        urls_grid.addWidget(self.lbl_pull_status, 2, 0, 1, 4)
+        status_layout.addLayout(urls_grid)
+        root_layout.addWidget(status_group)
+
+        # File Selection Group
+        file_group = QGroupBox("1. Arquivo do Livro")
+        file_layout = QVBoxLayout(file_group)
+        self.drop_zone = DropZoneFrame()
+        dz_layout = QVBoxLayout(self.drop_zone)
+        dz_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_drop_title = QLabel("Arraste seu livro (.epub, .pdf, .mobi, .azw3) aqui ou clique para escolher")
+        self.lbl_drop_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_drop_title.setStyleSheet("font-weight: 600; font-size: 14px; color: #e2e8f0;")
+        self.lbl_selected_file = QLabel("Nenhum arquivo selecionado")
+        self.lbl_selected_file.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_selected_file.setStyleSheet("color: #38bdf8; font-weight: 600;")
+        dz_layout.addWidget(self.lbl_drop_title)
+        dz_layout.addWidget(self.lbl_selected_file)
+
+        self.drop_zone.file_dropped.connect(self._set_input_file)
+        self.drop_zone.clicked.connect(self._browse_input_file)
+        file_layout.addWidget(self.drop_zone)
+        root_layout.addWidget(file_group)
+
+        # Translation Settings Group
+        cfg_group = QGroupBox("2. Configurações de Tradução & Pasta de Destino")
+        cfg_grid = QGridLayout(cfg_group)
+        cfg_grid.setHorizontalSpacing(12)
+        cfg_grid.setVerticalSpacing(10)
+
+        cfg_grid.addWidget(QLabel("Motor de Tradução:"), 0, 0)
+        self.engine_combo = QComboBox()
+        self.engine_combo.addItem("Google Translate (Gratuito — Ultra Rápido 8x Paralelo)", "google")
+        self.engine_combo.addItem("Ollama (IA Local — Melhor Qualidade Literária)", "ollama")
+        self.engine_combo.addItem("LM Studio (IA Local — Servidor :1234)", "lmstudio")
+        self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
+        cfg_grid.addWidget(self.engine_combo, 0, 1)
+
+        self.lbl_model = QLabel("Modelo:")
+        cfg_grid.addWidget(self.lbl_model, 0, 2)
+        self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        cfg_grid.addWidget(self.model_combo, 0, 3)
+
+        cfg_grid.addWidget(QLabel("Idioma de Origem:"), 1, 0)
+        self.source_combo = QComboBox()
+        for label, val in [
+            ("Detectar automaticamente", "auto"),
+            ("Inglês (English)", "English"),
+            ("Espanhol (Spanish)", "Spanish"),
+            ("Francês (French)", "French"),
+            ("Alemão (German)", "German"),
+            ("Italiano (Italian)", "Italian"),
+            ("Japonês (Japanese)", "Japanese"),
+            ("Chinês (Chinese)", "Chinese"),
+            ("Coreano (Korean)", "Korean"),
+            ("Russo (Russian)", "Russian"),
+        ]:
+            self.source_combo.addItem(label, val)
+        cfg_grid.addWidget(self.source_combo, 1, 1)
+
+        cfg_grid.addWidget(QLabel("Idioma de Destino:"), 1, 2)
+        self.target_combo = QComboBox()
+        for label, val in [
+            ("Português (Brasil)", "Português do Brasil"),
+            ("Inglês (English)", "English"),
+            ("Espanhol (Spanish)", "Spanish"),
+            ("Francês (French)", "French"),
+            ("Alemão (German)", "German"),
+            ("Italiano (Italian)", "Italian"),
+        ]:
+            self.target_combo.addItem(label, val)
+        cfg_grid.addWidget(self.target_combo, 1, 3)
+
+        cfg_grid.addWidget(QLabel("Saída p/ MOBI/AZW3:"), 2, 0)
+        self.mobi_combo = QComboBox()
+        self.mobi_combo.addItem("Manter .mobi (via Calibre)", "mobi")
+        self.mobi_combo.addItem("Gerar .epub (estrutura mais fiel)", "epub")
+        self.mobi_combo.addItem("Gerar .azw3 (via Calibre)", "azw3")
+        cfg_grid.addWidget(self.mobi_combo, 2, 1)
+
+        self.bilingual_check = QCheckBox("Modo Bilíngue (manter texto original acima da tradução)")
+        cfg_grid.addWidget(self.bilingual_check, 2, 2, 1, 2)
+
+        self.lbl_glossary = QLabel("Glossário / Instruções p/ IA (opcional):")
+        cfg_grid.addWidget(self.lbl_glossary, 3, 0, Qt.AlignmentFlag.AlignTop)
+        self.glossary_edit = QPlainTextEdit()
+        self.glossary_edit.setMaximumHeight(64)
+        self.glossary_edit.setPlaceholderText(
+            "Ex.: Não traduza nomes próprios como 'Li Ximing'. Traduza 'Dharma Artifact' como 'Artefato do Dharma'."
+        )
+        cfg_grid.addWidget(self.glossary_edit, 3, 1, 1, 3)
+
+        cfg_grid.addWidget(QLabel("Salvar livros em:"), 4, 0)
+        out_row = QHBoxLayout()
+        self.output_dir_edit = QLineEdit(DEFAULT_OUTPUT_DIR)
+        self.output_dir_edit.editingFinished.connect(self._persist_output_dir)
+        self.btn_pick_dir = QPushButton("Escolher Pasta...")
+        self.btn_pick_dir.clicked.connect(self._pick_output_dir)
+        self.btn_open_dir = QPushButton("Abrir Pasta")
+        self.btn_open_dir.clicked.connect(lambda: self._open_in_explorer(self.output_dir_edit.text().strip()))
+        out_row.addWidget(self.output_dir_edit, 1)
+        out_row.addWidget(self.btn_pick_dir)
+        out_row.addWidget(self.btn_open_dir)
+        cfg_grid.addLayout(out_row, 4, 1, 1, 3)
+
+        btn_start_row = QHBoxLayout()
+        self.btn_start = QPushButton("Iniciar Tradução")
+        self.btn_start.setObjectName("btnPrimary")
+        self.btn_start.clicked.connect(self._start_translation)
+        btn_start_row.addWidget(self.btn_start)
+        btn_start_row.addStretch(1)
+        cfg_grid.addLayout(btn_start_row, 5, 0, 1, 4)
+
+        root_layout.addWidget(cfg_group)
+
+        # Progress Group
+        prog_group = QGroupBox("3. Progresso, Velocidade e Logs")
+        prog_layout = QVBoxLayout(prog_group)
+        prog_layout.setSpacing(8)
+
+        prog_top = QHBoxLayout()
+        self.lbl_step = QLabel("Pronto para traduzir.")
+        self.lbl_step.setStyleSheet("font-weight: 600; color: #f8fafc;")
+        self.lbl_metrics = QLabel("")
+        self.lbl_metrics.setStyleSheet("color: #38bdf8; font-weight: 600;")
+        prog_top.addWidget(self.lbl_step, 1)
+        prog_top.addWidget(self.lbl_metrics)
+        prog_layout.addLayout(prog_top)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        prog_layout.addWidget(self.progress_bar)
+
+        self.lbl_saved_path = QLabel("")
+        self.lbl_saved_path.setStyleSheet("color: #86efac; font-weight: 600;")
+        self.lbl_saved_path.setWordWrap(True)
+        self.lbl_saved_path.hide()
+        prog_layout.addWidget(self.lbl_saved_path)
+
+        self.logs_edit = QPlainTextEdit()
+        self.logs_edit.setReadOnly(True)
+        self.logs_edit.setMinimumHeight(140)
+        self.logs_edit.setStyleSheet(
+            "background-color: #090e1a; font-family: Consolas, monospace; font-size: 12px;"
+        )
+        prog_layout.addWidget(self.logs_edit)
+
+        prog_btns = QHBoxLayout()
+        self.btn_cancel = QPushButton("Cancelar / Pausar (Salva Cache)")
+        self.btn_cancel.setObjectName("btnDanger")
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.clicked.connect(self._cancel_translation)
+
+        self.btn_show_file = QPushButton("Mostrar Arquivo na Pasta")
+        self.btn_show_file.setObjectName("btnSuccess")
+        self.btn_show_file.hide()
+        self.btn_show_file.clicked.connect(lambda: self._open_in_explorer(self.last_output_path or ""))
+
+        self.btn_save_as = QPushButton("Salvar Cópia Como...")
+        self.btn_save_as.hide()
+        self.btn_save_as.clicked.connect(self._save_copy_as)
+
+        prog_btns.addWidget(self.btn_cancel)
+        prog_btns.addWidget(self.btn_show_file)
+        prog_btns.addWidget(self.btn_save_as)
+        prog_btns.addStretch(1)
+        prog_layout.addLayout(prog_btns)
+
+        root_layout.addWidget(prog_group)
+
+        scroll.setWidget(container)
+        self.setCentralWidget(scroll)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        self.drop_zone.dragEnterEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        self.drop_zone.dropEvent(event)
+
+    def _load_saved_settings(self) -> None:
+        cfg = load_settings()
+        self.output_dir_edit.setText(cfg.get("output_dir") or DEFAULT_OUTPUT_DIR)
+
+    def _persist_output_dir(self) -> str:
+        raw = self.output_dir_edit.text().strip() or DEFAULT_OUTPUT_DIR
+        abs_path = os.path.abspath(os.path.expanduser(raw))
+        os.makedirs(abs_path, exist_ok=True)
+        self.output_dir_edit.setText(abs_path)
+        save_settings({"output_dir": abs_path})
+        return abs_path
+
+    def _pick_output_dir(self) -> None:
+        current = self.output_dir_edit.text().strip() or DEFAULT_OUTPUT_DIR
+        os.makedirs(current, exist_ok=True)
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Escolha a pasta para salvar os livros traduzidos", current
+        )
+        if chosen:
+            abs_path = os.path.abspath(chosen)
+            self.output_dir_edit.setText(abs_path)
+            save_settings({"output_dir": abs_path})
+
+    def _open_in_explorer(self, target: str) -> None:
+        if not target:
+            target = self._persist_output_dir()
+        if os.path.isfile(target):
+            subprocess.Popen(f'explorer.exe /select,"{os.path.abspath(target)}"')
+        else:
+            os.makedirs(target, exist_ok=True)
+            subprocess.Popen(["explorer.exe", os.path.abspath(target)])
+
+    def _browse_input_file(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Selecionar livro para traduzir",
+            "",
+            "Livros (*.epub *.pdf *.mobi *.azw3);;Todos os arquivos (*.*)",
+        )
+        if chosen:
+            self._set_input_file(chosen)
+
+    def _set_input_file(self, path: str) -> None:
+        if not os.path.exists(path):
+            return
+        self.selected_input_path = os.path.abspath(path)
+        mb = os.path.getsize(self.selected_input_path) / (1024 * 1024)
+        self.lbl_selected_file.setText(
+            f"Selecionado: {os.path.basename(self.selected_input_path)} ({mb:.2f} MB)"
+        )
+
+    def refresh_status(self) -> None:
+        if self.status_worker and self.status_worker.isRunning():
+            return
+        self.btn_refresh.setEnabled(False)
+        self.status_worker = StatusWorker(
+            self.ollama_url_edit.text().strip() or OllamaTranslator.DEFAULT_URL,
+            self.lmstudio_url_edit.text().strip() or LMStudioTranslator.DEFAULT_URL,
+            self.cache,
+        )
+        self.status_worker.status_ready.connect(self._on_status_ready)
+        self.status_worker.start()
+
+    def _on_status_ready(self, data: dict) -> None:
+        self.btn_refresh.setEnabled(True)
+        ol = data["ollama"]
+        lm = data["lmstudio"]
+        self.ollama_models = ol.get("models", [])
+        self.lmstudio_models = lm.get("models", [])
+
+        if ol["online"]:
+            cnt = len(self.ollama_models)
+            self.lbl_ollama_badge.setText(f"● Ollama Online ({cnt} modelo{'s' if cnt != 1 else ''})")
+            self.lbl_ollama_badge.setStyleSheet(
+                "background:#162032; border:1px solid #22c55e; border-radius:12px; padding:4px 10px; color:#86efac;"
+            )
+        else:
+            self.lbl_ollama_badge.setText("● Ollama Offline")
+            self.lbl_ollama_badge.setStyleSheet(
+                "background:#162032; border:1px solid #ef4444; border-radius:12px; padding:4px 10px; color:#fca5a5;"
+            )
+
+        if lm["online"]:
+            cnt = len(self.lmstudio_models)
+            self.lbl_lmstudio_badge.setText(f"● LM Studio Online ({cnt} modelo{'s' if cnt != 1 else ''})")
+            self.lbl_lmstudio_badge.setStyleSheet(
+                "background:#162032; border:1px solid #22c55e; border-radius:12px; padding:4px 10px; color:#86efac;"
+            )
+        else:
+            self.lbl_lmstudio_badge.setText("● LM Studio Offline")
+            self.lbl_lmstudio_badge.setStyleSheet(
+                "background:#162032; border:1px solid #ef4444; border-radius:12px; padding:4px 10px; color:#fca5a5;"
+            )
+
+        if data["calibre_found"]:
+            self.lbl_calibre_badge.setText("● Calibre OK (MOBI/AZW3)")
+            self.lbl_calibre_badge.setStyleSheet(
+                "background:#162032; border:1px solid #22c55e; border-radius:12px; padding:4px 10px; color:#86efac;"
+            )
+        else:
+            self.lbl_calibre_badge.setText("● Calibre ausente (MOBI→EPUB)")
+            self.lbl_calibre_badge.setStyleSheet(
+                "background:#162032; border:1px solid #f59e0b; border-radius:12px; padding:4px 10px; color:#fde68a;"
+            )
+
+        self.lbl_cache_badge.setText(f"Cache: {data['cache_segments']} segmentos")
+        self._populate_model_combo()
+
+    def _populate_model_combo(self) -> None:
+        eng = self.engine_combo.currentData()
+        prev = self.model_combo.currentText().strip()
+        self.model_combo.clear()
+        if eng == "ollama":
+            models = self.ollama_models or ["gemma3:4b", "qwen2.5:7b"]
+            self.model_combo.addItems(models)
+        elif eng == "lmstudio":
+            models = self.lmstudio_models or ["local-model"]
+            self.model_combo.addItems(models)
+        if prev and self.model_combo.findText(prev) >= 0:
+            self.model_combo.setCurrentText(prev)
+
+    def _on_engine_changed(self) -> None:
+        eng = self.engine_combo.currentData()
+        uses_llm = eng in ("ollama", "lmstudio")
+        self.lbl_model.setVisible(uses_llm)
+        self.model_combo.setVisible(uses_llm)
+        self.lbl_glossary.setVisible(uses_llm)
+        self.glossary_edit.setVisible(uses_llm)
+        self._populate_model_combo()
+
+    def _clear_cache(self) -> None:
+        reply = QMessageBox.question(
+            self,
+            "Limpar Cache",
+            "Deseja remover todos os segmentos traduzidos salvos no cache SQLite?",
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.cache.clear()
+            self.refresh_status()
+
+    def _pull_ollama_model(self) -> None:
+        if self.pull_worker and self.pull_worker.isRunning():
+            return
+        model_name = self.pull_combo.currentData()
+        base_url = self.ollama_url_edit.text().strip() or OllamaTranslator.DEFAULT_URL
+        self.btn_pull.setEnabled(False)
+        self.lbl_pull_status.setText(f"Iniciando download de {model_name}...")
+        self.pull_worker = OllamaPullWorker(base_url, model_name)
+        self.pull_worker.progress_update.connect(
+            lambda msg, pct: self.lbl_pull_status.setText(f"{msg} ({pct}%)")
+        )
+        self.pull_worker.pull_finished.connect(self._on_pull_finished)
+        self.pull_worker.start()
+
+    def _on_pull_finished(self, ok: bool, msg: str) -> None:
+        self.btn_pull.setEnabled(True)
+        self.lbl_pull_status.setText(msg)
+        if ok:
+            self.refresh_status()
+
+    def _start_translation(self) -> None:
+        if not self.selected_input_path or not os.path.exists(self.selected_input_path):
+            QMessageBox.warning(
+                self, "Arquivo necessário", "Selecione ou arraste um arquivo (.epub, .pdf, .mobi ou .azw3) primeiro."
+            )
+            return
+
+        engine = self.engine_combo.currentData()
+        ollama_url = self.ollama_url_edit.text().strip() or OllamaTranslator.DEFAULT_URL
+        lmstudio_url = self.lmstudio_url_edit.text().strip() or LMStudioTranslator.DEFAULT_URL
+        model_name = self.model_combo.currentText().strip()
+
+        if engine == "ollama":
+            if not model_name:
+                QMessageBox.warning(self, "Modelo necessário", "Informe ou baixe um modelo no Ollama.")
+                return
+            if not OllamaTranslator.check_status(ollama_url)["online"]:
+                QMessageBox.warning(
+                    self,
+                    "Ollama Offline",
+                    f"Ollama não está acessível em {ollama_url}. Inicie o Ollama ou escolha Google Translate.",
+                )
+                return
+        elif engine == "lmstudio":
+            st = LMStudioTranslator.check_status(lmstudio_url)
+            if not st["online"]:
+                QMessageBox.warning(
+                    self,
+                    "LM Studio Offline",
+                    f"LM Studio não está acessível em {lmstudio_url}. Ative o Local Server ou escolha outro motor.",
+                )
+                return
+            if not model_name:
+                model_name = st["models"][0] if st["models"] else "local-model"
+
+        out_dir = self._persist_output_dir()
+        base = os.path.basename(self.selected_input_path)
+        stem, ext = os.path.splitext(base)
+        ext = ext.lower()
+        mobi_fmt = self.mobi_combo.currentData()
+        out_ext = ext if ext not in (".mobi", ".azw3") else f".{mobi_fmt}"
+        output_path = resolve_clean_output_path(out_dir, stem, out_ext)
+
+        settings = {
+            "engine": engine,
+            "ollama_url": ollama_url,
+            "ollama_model": model_name,
+            "lmstudio_url": lmstudio_url,
+            "lmstudio_model": model_name or "local-model",
+            "source_lang": self.source_combo.currentData(),
+            "target_lang": self.target_combo.currentData(),
+            "mobi_output_format": mobi_fmt,
+            "bilingual": self.bilingual_check.isChecked(),
+            "glossary": self.glossary_edit.toPlainText(),
+        }
+
+        self.btn_start.setEnabled(False)
+        self.btn_cancel.setEnabled(True)
+        self.btn_show_file.hide()
+        self.btn_save_as.hide()
+        self.lbl_saved_path.hide()
+        self.logs_edit.clear()
+        self.progress_bar.setValue(0)
+        self.lbl_step.setText("Iniciando...")
+        self.lbl_metrics.setText("")
+        self.last_output_path = None
+        self.trans_started_at = time.monotonic()
+
+        self.trans_worker = TranslationWorker(
+            self.selected_input_path, output_path, settings, self.cache
+        )
+        self.trans_worker.progress_changed.connect(self._on_progress_changed)
+        self.trans_worker.log_added.connect(self.logs_edit.appendPlainText)
+        self.trans_worker.finished_ok.connect(self._on_translation_ok)
+        self.trans_worker.cancelled.connect(self._on_translation_cancelled)
+        self.trans_worker.failed.connect(self._on_translation_failed)
+        self.trans_worker.start()
+
+    def _on_progress_changed(self, current: int, total: int, message: str) -> None:
+        pct = max(0, min(100, int((current / max(1, total)) * 100)))
+        self.progress_bar.setValue(pct)
+        self.lbl_step.setText(message)
+        elapsed = max(0.05, time.monotonic() - self.trans_started_at)
+        if current > 0 and total > current:
+            rate = current / elapsed
+            eta = (total - current) / max(rate, 0.01)
+            self.lbl_metrics.setText(
+                f"{rate:.1f} blocos/s • Decorrido: {format_duration(elapsed)} • Restante: ~{format_duration(eta)}"
+            )
+        else:
+            self.lbl_metrics.setText(f"Decorrido: {format_duration(elapsed)}")
+
+    def _cancel_translation(self) -> None:
+        if self.trans_worker and self.trans_worker.isRunning():
+            self.btn_cancel.setEnabled(False)
+            self.lbl_step.setText("Cancelando após o lote atual (salvando cache)...")
+            self.trans_worker.request_cancel()
+
+    def _on_translation_ok(self, output_path: str) -> None:
+        self.btn_start.setEnabled(True)
+        self.btn_cancel.setEnabled(False)
+        self.progress_bar.setValue(100)
+        elapsed = time.monotonic() - self.trans_started_at
+        self.lbl_step.setText("Tradução concluída com sucesso!")
+        self.lbl_metrics.setText(f"Tempo total: {format_duration(elapsed)}")
+        self.last_output_path = output_path
+        self.lbl_saved_path.setText(f"Salvo em: {output_path}")
+        self.lbl_saved_path.show()
+        self.btn_show_file.show()
+        self.btn_save_as.show()
+        self.refresh_status()
+
+    def _on_translation_cancelled(self) -> None:
+        self.btn_start.setEnabled(True)
+        self.btn_cancel.setEnabled(False)
+        self.lbl_step.setText("Pausado/Cancelado — progresso salvo no cache.")
+        self.refresh_status()
+
+    def _on_translation_failed(self, err: str) -> None:
+        self.btn_start.setEnabled(True)
+        self.btn_cancel.setEnabled(False)
+        self.lbl_step.setText(f"Erro: {err}")
+        QMessageBox.critical(self, "Erro na tradução", err)
+        self.refresh_status()
+
+    def _save_copy_as(self) -> None:
+        if not self.last_output_path or not os.path.exists(self.last_output_path):
+            return
+        ext = os.path.splitext(self.last_output_path)[1].lstrip(".")
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "Salvar cópia do livro traduzido",
+            self.last_output_path,
+            f"Arquivo {ext.upper()} (*.{ext});;Todos os arquivos (*.*)",
+        )
+        if chosen and os.path.abspath(chosen) != os.path.abspath(self.last_output_path):
+            shutil.copy2(self.last_output_path, chosen)
+            self.lbl_saved_path.setText(f"Cópia salva em: {chosen}")
+
+    def closeEvent(self, event) -> None:
+        if self.trans_worker and self.trans_worker.isRunning():
+            self.trans_worker.request_cancel()
+            self.trans_worker.wait(5000)
+        super().closeEvent(event)
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setStyleSheet(DARK_STYLESHEET)
+    win = MainWindow()
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

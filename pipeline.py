@@ -1,0 +1,60 @@
+"""Unified file-routing pipeline for EPUB, PDF, MOBI, and AZW3 translation."""
+
+from __future__ import annotations
+
+import os
+from typing import Callable, Optional
+
+from epub_processor import translate_epub
+from mobi_processor import translate_mobi
+from pdf_processor import translate_pdf
+from translator_engine import BaseTranslator
+
+SUPPORTED_EXTENSIONS = {".epub", ".pdf", ".mobi", ".azw3"}
+
+
+def translate_book(
+    input_path: str,
+    output_path: str,
+    translator: BaseTranslator,
+    bilingual: bool = False,
+    mobi_output_format: str = "mobi",
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> str:
+    """Route translation to the appropriate structure-preserving processor."""
+    ext = os.path.splitext(input_path)[1].lower()
+    if ext not in SUPPORTED_EXTENSIONS:
+        raise ValueError(
+            f"Formato não suportado: '{ext}'. Use: {', '.join(sorted(SUPPORTED_EXTENSIONS))}"
+        )
+
+    if ext == ".epub":
+        return translate_epub(
+            input_path=input_path,
+            output_path=output_path,
+            translator=translator,
+            bilingual=bilingual,
+            progress_callback=progress_callback,
+            cancel_check=cancel_check,
+        )
+
+    if ext == ".pdf":
+        return translate_pdf(
+            input_path=input_path,
+            output_path=output_path,
+            translator=translator,
+            bilingual=bilingual,
+            progress_callback=progress_callback,
+            cancel_check=cancel_check,
+        )
+
+    return translate_mobi(
+        input_path=input_path,
+        output_path=output_path,
+        translator=translator,
+        bilingual=bilingual,
+        output_format=mobi_output_format,
+        progress_callback=progress_callback,
+        cancel_check=cancel_check,
+    )

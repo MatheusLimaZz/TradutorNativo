@@ -1,0 +1,12 @@
+.venv/
+dist/
+build/
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+translator.log
+outputs/
+settings.json
+providers.json

@@ -1,0 +1,172 @@
+"""Structure-preserving MOBI / AZW3 translator via Calibre ebook-convert or mobi fallback."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import zipfile
+from typing import Callable, Optional
+
+from epub_processor import translate_epub
+from translator_engine import BaseTranslator, TranslationCancelled
+
+
+CALIBRE_CANDIDATES = [
+    r"C:\Program Files\Calibre2\ebook-convert.exe",
+    r"C:\Program Files (x86)\Calibre2\ebook-convert.exe",
+]
+
+
+def find_ebook_convert() -> Optional[str]:
+    """Locate Calibre's ebook-convert executable if installed."""
+    found = shutil.which("ebook-convert")
+    if found and os.path.exists(found):
+        return found
+    for candidate in CALIBRE_CANDIDATES:
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def _run_ebook_convert(ebook_convert_exe: str, src: str, dst: str) -> None:
+    proc = subprocess.run(
+        [ebook_convert_exe, src, dst],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
+    if proc.returncode != 0 or not os.path.exists(dst):
+        raise RuntimeError(
+            f"Falha ao executar ebook-convert ({proc.returncode}): {proc.stdout[-800:]}"
+        )
+
+
+def _package_html_dir_as_epub(extracted_dir: str, epub_path: str) -> None:
+    """Fallback packager when Calibre is unavailable and mobi.extract produces HTML/EPUB."""
+    # Check if mobi.extract already produced an epub file inside extracted_dir
+    for root, _dirs, files in os.walk(extracted_dir):
+        for fname in files:
+            if fname.lower().endswith(".epub"):
+                shutil.copy2(os.path.join(root, fname), epub_path)
+                return
+
+    html_files: list[str] = []
+    for root, _dirs, files in os.walk(extracted_dir):
+        for fname in sorted(files):
+            if fname.lower().endswith((".html", ".xhtml", ".htm")):
+                html_files.append(os.path.relpath(os.path.join(root, fname), extracted_dir).replace("\\", "/"))
+
+    if not html_files:
+        raise RuntimeError("Não foi possível extrair conteúdo HTML/EPUB do arquivo MOBI.")
+
+    # Build minimal valid EPUB wrapping extracted files
+    manifest_items = []
+    spine_items = []
+    for idx, rel in enumerate(html_files):
+        item_id = f"item{idx}"
+        manifest_items.append(f'<item id="{item_id}" href="{rel}" media-type="application/xhtml+xml"/>')
+        spine_items.append(f'<itemref idref="{item_id}"/>')
+
+    opf_xml = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="BookId">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        '<dc:title>Book</dc:title><dc:language>en</dc:language>'
+        '</metadata>'
+        f'<manifest>{"".join(manifest_items)}</manifest>'
+        f'<spine>{"".join(spine_items)}</spine>'
+        '</package>'
+    )
+    container_xml = (
+        '<?xml version="1.0"?>'
+        '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+        '<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+        '</container>'
+    )
+
+    with zipfile.ZipFile(epub_path, "w") as zout:
+        zout.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        zout.writestr("META-INF/container.xml", container_xml, compress_type=zipfile.ZIP_DEFLATED)
+        zout.writestr("content.opf", opf_xml, compress_type=zipfile.ZIP_DEFLATED)
+        for root, _dirs, files in os.walk(extracted_dir):
+            for fname in files:
+                full = os.path.join(root, fname)
+                rel = os.path.relpath(full, extracted_dir).replace("\\", "/")
+                zout.write(full, rel, compress_type=zipfile.ZIP_DEFLATED)
+
+
+def translate_mobi(
+    input_path: str,
+    output_path: str,
+    translator: BaseTranslator,
+    bilingual: bool = False,
+    output_format: str = "mobi",
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> str:
+    """Translate a MOBI/AZW3 file by converting via EPUB and optionally back to MOBI/AZW3."""
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    ebook_convert = find_ebook_convert()
+    temp_dir = tempfile.mkdtemp(prefix="mobi_trans_")
+
+    try:
+        if cancel_check and cancel_check():
+            raise TranslationCancelled("Tradução cancelada pelo usuário.")
+
+        temp_in_epub = os.path.join(temp_dir, "input.epub")
+        temp_out_epub = os.path.join(temp_dir, "output.epub")
+
+        if progress_callback:
+            progress_callback(0, 100, "Convertendo MOBI/AZW3 para estrutura EPUB...")
+
+        if ebook_convert:
+            _run_ebook_convert(ebook_convert, input_path, temp_in_epub)
+        else:
+            import mobi  # type: ignore
+
+            extracted_temp_dir, _filepath = mobi.extract(input_path)
+            try:
+                _package_html_dir_as_epub(extracted_temp_dir, temp_in_epub)
+            finally:
+                shutil.rmtree(extracted_temp_dir, ignore_errors=True)
+
+        def _epub_progress(step: float, total: float, msg: str) -> None:
+            if progress_callback:
+                scaled = 10 + int((step / max(1.0, float(total))) * 80)
+                progress_callback(scaled, 100, msg)
+
+        translate_epub(
+            temp_in_epub,
+            temp_out_epub,
+            translator=translator,
+            bilingual=bilingual,
+            progress_callback=_epub_progress,
+            cancel_check=cancel_check,
+        )
+
+        if cancel_check and cancel_check():
+            raise TranslationCancelled("Tradução cancelada pelo usuário.")
+
+        desired_ext = (output_format or "mobi").lower().lstrip(".")
+        if desired_ext in ("mobi", "azw3") and ebook_convert:
+            if progress_callback:
+                progress_callback(92, 100, f"Convertendo resultado para .{desired_ext} via Calibre...")
+            final_path = os.path.splitext(output_path)[0] + f".{desired_ext}"
+            _run_ebook_convert(ebook_convert, temp_out_epub, final_path)
+            if progress_callback:
+                progress_callback(100, 100, "Conversão concluída!")
+            return final_path
+
+        # Fallback or user requested .epub output
+        final_epub_path = os.path.splitext(output_path)[0] + ".epub"
+        shutil.copy2(temp_out_epub, final_epub_path)
+        if progress_callback:
+            progress_callback(100, 100, "EPUB traduzido gerado!")
+        return final_epub_path
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)

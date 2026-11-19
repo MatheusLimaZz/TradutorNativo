@@ -1,0 +1,516 @@
+"""Structure-preserving EPUB translator."""
+
+from __future__ import annotations
+
+import copy
+import os
+import re
+import shutil
+import tempfile
+import zipfile
+from typing import Callable, Optional
+
+from bs4 import BeautifulSoup, NavigableString, Tag
+
+from translator_engine import BaseTranslator, TranslationCancelled
+
+SKIP_PARENTS = {"script", "style", "code", "pre", "svg", "math", "noscript"}
+BLOCK_TAGS = {
+    "p",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "li",
+    "blockquote",
+    "dt",
+    "dd",
+    "figcaption",
+    "th",
+    "td",
+    "caption",
+    "div",
+}
+CONTAINER_BLOCK_TAGS = {
+    "p",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "li",
+    "blockquote",
+    "dt",
+    "dd",
+    "figcaption",
+    "th",
+    "td",
+    "caption",
+    "div",
+    "ul",
+    "ol",
+    "table",
+    "section",
+    "article",
+    "header",
+    "footer",
+    "aside",
+    "figure",
+    "nav",
+}
+INLINE_TAGS = {
+    "em",
+    "i",
+    "b",
+    "strong",
+    "span",
+    "a",
+    "sup",
+    "sub",
+    "u",
+    "small",
+    "cite",
+    "q",
+    "mark",
+    "abbr",
+    "s",
+    "del",
+    "ins",
+    "ruby",
+    "rt",
+    "rp",
+}
+VOID_INLINE_TAGS = {"br", "wbr"}
+
+BCP47_MAP = {
+    "português do brasil": "pt-BR",
+    "português (brasil)": "pt-BR",
+    "pt-br": "pt-BR",
+    "pt": "pt",
+    "portuguese": "pt",
+    "inglês": "en",
+    "english": "en",
+    "en": "en",
+    "espanhol": "es",
+    "spanish": "es",
+    "es": "es",
+    "francês": "fr",
+    "french": "fr",
+    "fr": "fr",
+    "alemão": "de",
+    "german": "de",
+    "de": "de",
+    "italiano": "it",
+    "italian": "it",
+    "it": "it",
+    "japonês": "ja",
+    "japanese": "ja",
+    "ja": "ja",
+    "chinês": "zh-CN",
+    "chinese": "zh-CN",
+    "coreano": "ko",
+    "korean": "ko",
+    "ko": "ko",
+    "russo": "ru",
+    "russian": "ru",
+    "ru": "ru",
+}
+
+
+def _target_lang_bcp47(target_lang: str) -> str:
+    key = (target_lang or "pt-BR").strip().lower()
+    return BCP47_MAP.get(key, target_lang.strip() or "pt-BR")
+
+
+def protect_inline_tags(element: Tag) -> tuple[str, dict[int, tuple[str, dict]]]:
+    """Serialize an element's children into text with numbered <tN> / <brN/> placeholders."""
+    tag_map: dict[int, tuple[str, dict]] = {}
+    counter = [0]
+
+    def _walk(node) -> str:
+        if isinstance(node, NavigableString):
+            # Ignore comments / processing instructions
+            if type(node) is not NavigableString:
+                return ""
+            return str(node)
+
+        if not isinstance(node, Tag):
+            return ""
+
+        name = node.name.lower() if node.name else ""
+        if name in SKIP_PARENTS:
+            return ""
+
+        if name in VOID_INLINE_TAGS:
+            idx = counter[0]
+            counter[0] += 1
+            tag_map[idx] = (node.name, dict(node.attrs))
+            return f"<br{idx}/>"
+
+        if name in INLINE_TAGS:
+            idx = counter[0]
+            counter[0] += 1
+            tag_map[idx] = (node.name, dict(node.attrs))
+            inner = "".join(_walk(child) for child in node.children)
+            return f"<t{idx}>{inner}</t{idx}>"
+
+        # Fallback: preserve unknown inline/child elements as numbered wrapper if small, else recurse
+        if node.find(True):
+            return "".join(_walk(child) for child in node.children)
+        idx = counter[0]
+        counter[0] += 1
+        tag_map[idx] = (node.name, dict(node.attrs))
+        return f"<t{idx}>{node.get_text()}</t{idx}>"
+
+    serialized = "".join(_walk(child) for child in element.children)
+    return serialized, tag_map
+
+
+_TOKEN_RE = re.compile(r"(<t(\d+)>|</t(\d+)>|<br(\d+)\s*/?>)", re.IGNORECASE)
+
+
+def restore_inline_tags(
+    element: Tag,
+    translated_text: str,
+    tag_map: dict[int, tuple[str, dict]],
+    soup: BeautifulSoup,
+) -> list:
+    """Rebuild BeautifulSoup child nodes from translated text and the inline tag map."""
+    if not tag_map:
+        return [NavigableString(translated_text)]
+
+    if (
+        len(tag_map) == 1
+        and 0 in tag_map
+        and tag_map[0][0].lower() not in VOID_INLINE_TAGS
+        and not re.search(r"</?t0>", translated_text, re.IGNORECASE)
+    ):
+        translated_text = f"<t0>{translated_text}</t0>"
+
+    root_nodes: list = []
+    stack: list[tuple[int, Tag]] = []
+
+    def _append_node(node) -> None:
+        if stack:
+            stack[-1][1].append(node)
+        else:
+            root_nodes.append(node)
+
+    pos = 0
+    for match in _TOKEN_RE.finditer(translated_text):
+        start, end = match.span()
+        if start > pos:
+            _append_node(NavigableString(translated_text[pos:start]))
+        pos = end
+
+        open_id = match.group(2)
+        close_id = match.group(3)
+        void_id = match.group(4)
+
+        if open_id is not None:
+            idx = int(open_id)
+            if idx in tag_map:
+                tag_name, attrs = tag_map[idx]
+                new_tag = soup.new_tag(tag_name)
+                for k, v in attrs.items():
+                    new_tag[k] = copy.deepcopy(v)
+                _append_node(new_tag)
+                stack.append((idx, new_tag))
+            else:
+                _append_node(NavigableString(match.group(0)))
+        elif close_id is not None:
+            idx = int(close_id)
+            # Pop down to matching open tag if present on stack
+            found_at = None
+            for i in range(len(stack) - 1, -1, -1):
+                if stack[i][0] == idx:
+                    found_at = i
+                    break
+            if found_at is not None:
+                del stack[found_at:]
+        elif void_id is not None:
+            idx = int(void_id)
+            if idx in tag_map:
+                tag_name, attrs = tag_map[idx]
+                new_tag = soup.new_tag(tag_name)
+                for k, v in attrs.items():
+                    new_tag[k] = copy.deepcopy(v)
+                _append_node(new_tag)
+
+    if pos < len(translated_text):
+        _append_node(NavigableString(translated_text[pos:]))
+
+    return root_nodes
+
+
+def _has_alpha(text: str) -> bool:
+    return any(ch.isalpha() for ch in text)
+
+
+def _is_leaf_translatable_block(tag: Tag) -> bool:
+    if not tag.name:
+        return False
+    name = tag.name.lower()
+    if name not in BLOCK_TAGS:
+        return False
+    for parent in tag.parents:
+        if parent.name and parent.name.lower() in SKIP_PARENTS:
+            return False
+    # Do not select container elements that wrap other block elements
+    for desc in tag.descendants:
+        if isinstance(desc, Tag) and desc.name and desc.name.lower() in CONTAINER_BLOCK_TAGS:
+            return False
+    plain = tag.get_text(" ", strip=True)
+    return bool(plain and _has_alpha(plain))
+
+
+def _parse_markup(raw_bytes: bytes, is_xml: bool) -> tuple[BeautifulSoup, bool]:
+    text = raw_bytes.decode("utf-8", errors="replace")
+    looks_xml = is_xml or text.lstrip().startswith("<?xml") or "http://www.w3.org/1999/xhtml" in text[:600]
+    if looks_xml:
+        try:
+            soup = BeautifulSoup(text, "xml")
+            if soup.find(True) is not None:
+                return soup, True
+        except Exception:
+            pass
+    soup = BeautifulSoup(text, "lxml")
+    return soup, False
+
+
+def _serialize_markup(soup: BeautifulSoup, is_xml_mode: bool) -> bytes:
+    if is_xml_mode:
+        return str(soup).encode("utf-8")
+    return soup.encode("utf-8")
+
+
+def _insert_bilingual_original(element: Tag, soup: BeautifulSoup) -> None:
+    """Preserve the original text in a subtle .orig-text block above the translated block."""
+    orig_div = soup.new_tag("div")
+    orig_div["class"] = "orig-text"
+    orig_div["style"] = "opacity:0.65; font-size:0.88em; margin-bottom:0.25em;"
+    for child in list(element.contents):
+        orig_div.append(copy.copy(child))
+
+    tag_name = (element.name or "").lower()
+    if tag_name in {"li", "td", "th", "dt", "dd", "caption"}:
+        # Must keep wrapper valid inside list/table cells
+        element.insert(0, orig_div)
+    else:
+        element.insert_before(orig_div)
+
+
+def translate_epub(
+    input_path: str,
+    output_path: str,
+    translator: BaseTranslator,
+    bilingual: bool = False,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> str:
+    """Translate an EPUB file while preserving structure, styles, images, and TOC."""
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    temp_dir = tempfile.mkdtemp(prefix="epub_trans_")
+
+    try:
+        with zipfile.ZipFile(input_path, "r") as zf:
+            zf.extractall(temp_dir)
+
+        content_files: list[str] = []
+        ncx_files: list[str] = []
+        opf_files: list[str] = []
+
+        for root, _dirs, files in os.walk(temp_dir):
+            for fname in sorted(files):
+                fpath = os.path.join(root, fname)
+                low = fname.lower()
+                if low.endswith((".xhtml", ".html", ".htm")):
+                    content_files.append(fpath)
+                elif low.endswith(".ncx"):
+                    ncx_files.append(fpath)
+                elif low.endswith(".opf"):
+                    opf_files.append(fpath)
+
+        content_files.sort()
+        ncx_files.sort()
+
+        if progress_callback:
+            progress_callback(0, 100, f"Analisando estrutura ({len(content_files)} capítulos)...")
+
+        lang_code = _target_lang_bcp47(translator.target_lang)
+        all_texts: list[str] = []
+        chapter_records: list[dict] = []
+        ncx_records: list[dict] = []
+
+        # 1. Parse all HTML/XHTML chapters upfront into a single global queue
+        for fpath in content_files:
+            if cancel_check and cancel_check():
+                raise TranslationCancelled("Tradução cancelada pelo usuário.")
+
+            with open(fpath, "rb") as f:
+                raw_bytes = f.read()
+
+            is_xhtml = fpath.lower().endswith(".xhtml")
+            soup, xml_mode = _parse_markup(raw_bytes, is_xhtml)
+            blocks: list[Tag] = [
+                tag for tag in soup.find_all(BLOCK_TAGS) if _is_leaf_translatable_block(tag)
+            ]
+
+            active_blocks: list[Tag] = []
+            tag_maps: list[dict[int, tuple[str, dict]]] = []
+            start_idx = len(all_texts)
+
+            for blk in blocks:
+                serialized, tmap = protect_inline_tags(blk)
+                if serialized.strip() and _has_alpha(serialized):
+                    active_blocks.append(blk)
+                    tag_maps.append(tmap)
+                    all_texts.append(serialized)
+
+            end_idx = len(all_texts)
+            chapter_records.append(
+                {
+                    "fpath": fpath,
+                    "soup": soup,
+                    "xml_mode": xml_mode,
+                    "active_blocks": active_blocks,
+                    "tag_maps": tag_maps,
+                    "start_idx": start_idx,
+                    "end_idx": end_idx,
+                }
+            )
+
+        # 2. Parse NCX Table of Contents labels into the same global queue
+        for fpath in ncx_files:
+            if cancel_check and cancel_check():
+                raise TranslationCancelled("Tradução cancelada pelo usuário.")
+
+            with open(fpath, "rb") as f:
+                raw_bytes = f.read()
+
+            soup = BeautifulSoup(raw_bytes.decode("utf-8", errors="replace"), "xml")
+            text_nodes: list[Tag] = []
+            start_idx = len(all_texts)
+
+            for nav_label in soup.find_all("navLabel"):
+                txt_tag = nav_label.find("text")
+                if txt_tag:
+                    val = txt_tag.get_text()
+                    if val and _has_alpha(val):
+                        text_nodes.append(txt_tag)
+                        all_texts.append(val)
+
+            end_idx = len(all_texts)
+            ncx_records.append(
+                {
+                    "fpath": fpath,
+                    "soup": soup,
+                    "text_nodes": text_nodes,
+                    "start_idx": start_idx,
+                    "end_idx": end_idx,
+                }
+            )
+
+        # 3. Translate entire book in one global deduplicated parallel pass
+        total_blocks = max(1, len(all_texts))
+        if all_texts:
+            def _global_progress(done_blocks: int, total_items: int) -> None:
+                if progress_callback:
+                    progress_callback(
+                        done_blocks,
+                        total_items,
+                        f"Traduzindo blocos: {done_blocks}/{total_items} ({len(content_files)} capítulos)",
+                    )
+
+            all_translated = translator.translate_batch(
+                all_texts,
+                cancel_check=cancel_check,
+                progress_cb=_global_progress,
+            )
+        else:
+            all_translated = []
+
+        if progress_callback:
+            progress_callback(total_blocks, total_blocks, "Aplicando traduções e salvando capítulos...")
+
+        # 4. Write translated chapters back preserving structure & inline tags
+        for rec in chapter_records:
+            soup = rec["soup"]
+            translated_slice = all_translated[rec["start_idx"] : rec["end_idx"]]
+            for blk, tmap, trans_txt in zip(rec["active_blocks"], rec["tag_maps"], translated_slice):
+                if bilingual:
+                    if (blk.name or "").lower() in {"li", "td", "th", "dt", "dd", "caption"}:
+                        orig_copy = copy.copy(blk)
+                        blk.clear()
+                        orig_div = soup.new_tag("div")
+                        orig_div["class"] = "orig-text"
+                        orig_div["style"] = "opacity:0.65; font-size:0.88em; margin-bottom:0.25em;"
+                        for ch in list(orig_copy.contents):
+                            orig_div.append(ch)
+                        blk.append(orig_div)
+                        for node in restore_inline_tags(blk, trans_txt, tmap, soup):
+                            blk.append(node)
+                    else:
+                        _insert_bilingual_original(blk, soup)
+                        blk.clear()
+                        for node in restore_inline_tags(blk, trans_txt, tmap, soup):
+                            blk.append(node)
+                else:
+                    blk.clear()
+                    for node in restore_inline_tags(blk, trans_txt, tmap, soup):
+                        blk.append(node)
+
+            html_tag = soup.find("html")
+            if html_tag and (html_tag.has_attr("lang") or html_tag.has_attr("xml:lang")):
+                if html_tag.has_attr("lang"):
+                    html_tag["lang"] = lang_code
+                if html_tag.has_attr("xml:lang"):
+                    html_tag["xml:lang"] = lang_code
+
+            with open(rec["fpath"], "wb") as f:
+                f.write(_serialize_markup(soup, rec["xml_mode"]))
+
+        # 5. Write translated NCX TOC labels
+        for rec in ncx_records:
+            translated_labels = all_translated[rec["start_idx"] : rec["end_idx"]]
+            for txt_tag, trans_val in zip(rec["text_nodes"], translated_labels):
+                txt_tag.string = trans_val
+            with open(rec["fpath"], "wb") as f:
+                f.write(str(rec["soup"]).encode("utf-8"))
+
+        # 6. Update OPF language metadata
+        for fpath in opf_files:
+            with open(fpath, "rb") as f:
+                raw_bytes = f.read()
+            soup = BeautifulSoup(raw_bytes.decode("utf-8", errors="replace"), "xml")
+            lang_tag = soup.find("dc:language") or soup.find("language")
+            if lang_tag:
+                lang_tag.string = lang_code
+            with open(fpath, "wb") as f:
+                f.write(str(soup).encode("utf-8"))
+
+        # 7. Repackage valid EPUB (mimetype stored uncompressed first)
+        if progress_callback:
+            progress_callback(total_blocks, total_blocks, "Empacotando arquivo EPUB final...")
+
+        mimetype_path = os.path.join(temp_dir, "mimetype")
+        with zipfile.ZipFile(output_path, "w") as zout:
+            if os.path.exists(mimetype_path):
+                zout.write(mimetype_path, "mimetype", compress_type=zipfile.ZIP_STORED)
+            else:
+                zout.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+
+            for root, _dirs, files in os.walk(temp_dir):
+                for fname in sorted(files):
+                    full_path = os.path.join(root, fname)
+                    rel_path = os.path.relpath(full_path, temp_dir).replace("\\", "/")
+                    if rel_path == "mimetype":
+                        continue
+                    zout.write(full_path, rel_path, compress_type=zipfile.ZIP_DEFLATED)
+
+        return output_path
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
