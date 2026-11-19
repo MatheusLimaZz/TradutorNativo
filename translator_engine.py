@@ -644,6 +644,277 @@ class LMStudioTranslator(OllamaTranslator):
         return choices[0].get("message", {}).get("content", "")
 
 
+class OpenAICompatibleTranslator(BaseTranslator):
+    """Universal translator for OpenAI /v1 compatible servers (Ollama, LM Studio, Gemini, Groq, OpenRouter, etc.)."""
+
+    def __init__(
+        self,
+        base_url: str = "http://localhost:11434/v1",
+        api_key: str = "",
+        model: str = "default",
+        temperature: float = 0.2,
+        workers: int = 1,
+        max_batch_chars: int = 2800,
+        max_batch_items: int = 16,
+        timeout: int = 180,
+        cache_namespace: str = "openai",
+        source_lang: str = "auto",
+        target_lang: str = "Português do Brasil",
+        glossary: str | Glossary = "",
+        cache: Optional[TranslationCache] = None,
+    ) -> None:
+        super().__init__(source_lang=source_lang, target_lang=target_lang, glossary=glossary, cache=cache)
+        self.base_url = self._normalize_v1_url(base_url)
+        self.api_key = api_key or ""
+        self.model = model or "default"
+        self.temperature = float(temperature)
+        self.workers = max(1, int(workers))
+        self.max_batch_chars = int(max_batch_chars)
+        self.max_batch_items = int(max_batch_items)
+        self.timeout = int(timeout)
+        self._cache_namespace = cache_namespace or "openai"
+
+    @property
+    def engine_name(self) -> str:
+        return self._cache_namespace
+
+    @property
+    def model_id(self) -> str:
+        return self.model
+
+    @staticmethod
+    def _normalize_v1_url(base_url: str) -> str:
+        url = (base_url or "http://localhost:11434/v1").strip().rstrip("/")
+        if not url.endswith("/v1"):
+            url = f"{url}/v1"
+        return url
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    @classmethod
+    def list_models(cls, base_url: str, api_key: str = "") -> list[str]:
+        v1 = cls._normalize_v1_url(base_url)
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        try:
+            resp = requests.get(f"{v1}/models", headers=headers, timeout=5)
+            resp.raise_for_status()
+            data = resp.json()
+            models_data = data.get("data", [])
+            return [m["id"] for m in models_data if isinstance(m, dict) and "id" in m]
+        except Exception:
+            return []
+
+    @classmethod
+    def check_status(cls, base_url: str, api_key: str = "") -> dict:
+        v1 = cls._normalize_v1_url(base_url)
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        try:
+            resp = requests.get(f"{v1}/models", headers=headers, timeout=3)
+            resp.raise_for_status()
+            data = resp.json()
+            models = [m["id"] for m in data.get("data", []) if isinstance(m, dict) and "id" in m]
+            return {"online": True, "models": models, "error": None, "url": v1}
+        except Exception as exc:
+            return {"online": False, "models": [], "error": str(exc), "url": v1}
+
+    def _build_system_prompt(self, single: bool = False, batch_texts: Optional[list[str]] = None) -> str:
+        src_desc = (
+            "the source language detected automatically"
+            if self.source_lang.lower() in ("auto", "detect", "automático")
+            else self.source_lang
+        )
+        glossary_block = ""
+        if batch_texts:
+            rel = self.glossary_obj.relevant_for_batch(batch_texts)
+            block = self.glossary_obj.to_prompt_block(rel)
+            if block:
+                glossary_block = f"\nGlossary / specific terminology rules (follow strictly):\n{block}\n"
+        elif not self.glossary_obj.is_empty():
+            block = self.glossary_obj.to_prompt_block()
+            if block:
+                glossary_block = f"\nGlossary / specific terminology rules (follow strictly):\n{block}\n"
+        elif self.glossary.strip():
+            glossary_block = (
+                "\nGlossary / specific terminology rules (follow strictly):\n"
+                f"{self.glossary.strip()}\n"
+            )
+
+        if single:
+            return (
+                f"You are an expert literary and technical book translator. "
+                f"Translate the user's text from {src_desc} into {self.target_lang}. "
+                f"Preserve tone, nuance, punctuation, and any inline XML/HTML placeholder tags "
+                f"such as <t0>, </t0>, <br0/>, <em>, <strong> in their exact corresponding positions. "
+                f"Do not explain, do not add notes, and do not wrap in markdown code blocks. "
+                f"Return ONLY the translated text."
+                f"{glossary_block}"
+            )
+
+        return (
+            f"You are an expert literary and technical book translator. "
+            f"Translate every segment from {src_desc} into {self.target_lang}, maintaining natural flow, "
+            f"literary quality, tone, and formatting.\n"
+            f"Rules:\n"
+            f"1. Keep EVERY <seg id=\"N\">...</seg> wrapper intact with its exact numeric id.\n"
+            f"2. Keep any inline tags like <t0>, </t0>, <br0/>, <em>, <strong> inside each segment "
+            f"in their corresponding translated positions without renaming or deleting them.\n"
+            f"3. Output ONLY the translated <seg id=\"N\">...</seg> blocks. No markdown fences, no commentary.\n"
+            f"{glossary_block}"
+        )
+
+    def _call_chat(self, system_prompt: str, user_prompt: str) -> str:
+        url = f"{self.base_url}/chat/completions"
+        payload = {
+            "model": self.model,
+            "temperature": self.temperature,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+
+        for attempt in range(4):
+            try:
+                resp = requests.post(url, headers=self._headers(), json=payload, timeout=self.timeout)
+                if resp.status_code == 429:
+                    retry_after = resp.headers.get("Retry-After")
+                    delay = float(retry_after) if retry_after else (1.5 * (attempt + 1))
+                    _log_event(f"[{self.engine_name}] 429 Rate limit. Sleeping {delay:.1f}s...")
+                    time.sleep(delay)
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                choices = data.get("choices") or []
+                if not choices:
+                    return ""
+                return choices[0].get("message", {}).get("content", "")
+            except Exception as exc:
+                if attempt == 3:
+                    _log_event(f"[{self.engine_name}] _call_chat falhou após 4 tentativas: {exc}")
+                    raise
+                time.sleep(1.0 * (attempt + 1))
+        return ""
+
+    def _translate_single(self, text: str) -> str:
+        system_prompt = self._build_system_prompt(single=True, batch_texts=[text])
+        for attempt in range(3):
+            try:
+                raw = self._call_chat(system_prompt, text)
+                cleaned = _strip_code_fences(raw)
+                seg_match = re.match(r"^<seg\s+id=[\"']?\d+[\"']?\s*>([\s\S]*?)</seg>$", cleaned)
+                if seg_match:
+                    cleaned = seg_match.group(1)
+                if cleaned:
+                    return cleaned
+            except Exception:
+                if attempt == 2:
+                    raise
+                time.sleep(1.0 * (attempt + 1))
+        return text
+
+    def _translate_group(self, group: list[str]) -> list[str]:
+        if len(group) == 1:
+            return [self._translate_single(group[0])]
+
+        prompt_lines = [f'<seg id="{i}">{txt}</seg>' for i, txt in enumerate(group)]
+        user_prompt = "\n".join(prompt_lines)
+        system_prompt = self._build_system_prompt(single=False, batch_texts=group)
+
+        parsed: dict[int, str] = {}
+        try:
+            raw = self._call_chat(system_prompt, user_prompt)
+            cleaned = _strip_code_fences(raw)
+            for match in re.finditer(r'<seg\s+id=[\"\']?(\d+)[\"\']?\s*>([\s\S]*?)</seg>', cleaned):
+                seg_id = int(match.group(1))
+                if 0 <= seg_id < len(group):
+                    parsed[seg_id] = match.group(2).strip()
+        except Exception:
+            parsed = {}
+
+        output: list[str] = []
+        for idx, original in enumerate(group):
+            if idx in parsed and parsed[idx]:
+                output.append(parsed[idx])
+            else:
+                output.append(self._translate_single(original))
+        return output
+
+    def _translate_uncached(
+        self,
+        items: list[str],
+        cancel_check: Optional[Callable[[], bool]] = None,
+        batch_progress_cb: Optional[Callable[[int, int], None]] = None,
+        on_batch_translated: Optional[Callable[[list[str], list[str]], None]] = None,
+    ) -> list[str]:
+        batches: list[list[str]] = []
+        current_batch: list[str] = []
+        current_chars = 0
+
+        for item in items:
+            item_len = len(item)
+            if current_batch and (
+                current_chars + item_len > self.max_batch_chars
+                or len(current_batch) >= self.max_batch_items
+            ):
+                batches.append(current_batch)
+                current_batch = []
+                current_chars = 0
+            current_batch.append(item)
+            current_chars += item_len
+
+        if current_batch:
+            batches.append(current_batch)
+
+        batch_results: list[Optional[list[str]]] = [None] * len(batches)
+        done_items = 0
+        total_items = len(items)
+
+        if self.workers <= 1 or len(batches) <= 1:
+            for idx, batch in enumerate(batches):
+                if cancel_check and cancel_check():
+                    raise TranslationCancelled("Tradução cancelada pelo usuário.")
+                translated_group = self._translate_group(batch)
+                batch_results[idx] = translated_group
+                if on_batch_translated:
+                    on_batch_translated(batch, translated_group)
+                done_items += len(batch)
+                if batch_progress_cb:
+                    batch_progress_cb(done_items, total_items)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self.workers) as executor:
+                future_to_idx = {
+                    executor.submit(self._translate_group, batch): idx
+                    for idx, batch in enumerate(batches)
+                }
+                for future in concurrent.futures.as_completed(future_to_idx):
+                    if cancel_check and cancel_check():
+                        for pending in future_to_idx:
+                            pending.cancel()
+                        raise TranslationCancelled("Tradução cancelada pelo usuário.")
+                    idx = future_to_idx[future]
+                    translated_group = future.result()
+                    batch_results[idx] = translated_group
+                    if on_batch_translated:
+                        on_batch_translated(batches[idx], translated_group)
+                    done_items += len(batches[idx])
+                    if batch_progress_cb:
+                        batch_progress_cb(done_items, total_items)
+
+        output: list[str] = []
+        for sub in batch_results:
+            if sub:
+                output.extend(sub)
+        return output
+
+
 class GoogleBatchTranslator(BaseTranslator):
     """Free Google Translate engine via dual endpoint (batchexecute RPC + GTX) with rate-control."""
 
@@ -918,8 +1189,44 @@ def build_translator(
     lmstudio_model: str = "local-model",
     glossary: str | Glossary = "",
     cache: Optional[TranslationCache] = None,
+    openai_base_url: str = "http://localhost:11434/v1",
+    openai_api_key: str = "",
+    openai_model: str = "default",
+    openai_temperature: float = 0.2,
+    openai_workers: int = 1,
+    openai_cache_namespace: str = "openai",
+    provider_profile: Any = None,
 ) -> BaseTranslator:
     """Factory to instantiate the requested translator engine."""
+    if provider_profile is not None:
+        return OpenAICompatibleTranslator(
+            base_url=provider_profile.base_url,
+            api_key=provider_profile.get_api_key(),
+            model=provider_profile.model,
+            temperature=provider_profile.temperature,
+            workers=provider_profile.workers,
+            max_batch_chars=provider_profile.max_batch_chars,
+            max_batch_items=provider_profile.max_batch_items,
+            timeout=provider_profile.timeout,
+            cache_namespace=provider_profile.cache_namespace,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            glossary=glossary,
+            cache=cache,
+        )
+    if engine in ("openai_compat", "openai"):
+        return OpenAICompatibleTranslator(
+            base_url=openai_base_url,
+            api_key=openai_api_key,
+            model=openai_model,
+            temperature=openai_temperature,
+            workers=openai_workers,
+            cache_namespace=openai_cache_namespace,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            glossary=glossary,
+            cache=cache,
+        )
     if engine == "ollama":
         return OllamaTranslator(
             model=ollama_model,

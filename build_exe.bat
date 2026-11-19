@@ -15,6 +15,7 @@ echo ==================================================
   --exclude-module tkinter ^
   --exclude-module flask ^
   --exclude-module webview ^
+  --hidden-import keyring.backends.Windows ^
   native_app.py
 
 if exist "build" rmdir /s /q "build"
@@ -27,4 +28,4 @@ if exist "dist\TradutorNativo\TradutorNativo.exe" (
   echo.
   echo Falha ao gerar pacote portavel.
 )
-pause
+if "%1" neq "--no-pause" pause
