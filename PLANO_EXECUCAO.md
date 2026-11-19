@@ -331,13 +331,13 @@ Ao final de **cada fase**:
 | T1.3 Pós-processamento editorial | ✅ |
 | T1.4 Google: nomes protegidos | ✅ |
 | T1.5 Google: backoff 429 | ✅ |
-| T2.1 book_analyzer | ⬜ |
-| T2.2 Classificação por IA | ⬜ |
-| T2.3 Painel de glossário | ⬜ |
-| T2.4 Glossário por série | ⬜ |
-| T2.5 Contexto entre lotes | ⬜ |
-| T2.6 QA automático | ⬜ |
-| T2.7 Híbrido Google + IA | ⬜ |
+| T2.1 book_analyzer | ✅ |
+| T2.2 Classificação por IA | ✅ |
+| T2.3 Painel de glossário | ✅ |
+| T2.4 Glossário por série | ✅ |
+| T2.5 Contexto entre lotes | ✅ |
+| T2.6 QA automático | ✅ |
+| T2.7 Híbrido Google + IA | ✅ |
 | T3.1 CacheOnly + exportação parcial | ⬜ |
 | T3.2 Leitor ao Vivo | ⬜ |
 | T3.3 Edição rápida | ⬜ |

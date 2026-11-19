@@ -186,3 +186,48 @@ class Glossary:
         entries = [GlossaryEntry.from_dict(d) for d in data.get("entries", [])]
         global_rules = [str(r) for r in data.get("global_rules", [])]
         return cls(entries=entries, global_rules=global_rules)
+
+    def merge(self, other: "Glossary", overwrite: bool = False) -> None:
+        """Merge another glossary into self, optionally overwriting matching source terms."""
+        existing_sources = {e.source.lower(): i for i, e in enumerate(self.entries)}
+        for entry in other.entries:
+            key = entry.source.lower()
+            if key in existing_sources:
+                if overwrite:
+                    self.entries[existing_sources[key]] = entry
+            else:
+                self.entries.append(entry)
+                existing_sources[key] = len(self.entries) - 1
+
+        for rule in other.global_rules:
+            if rule not in self.global_rules:
+                self.global_rules.append(rule)
+
+
+def get_book_glossary_path(book_hash: str) -> str:
+    import sys
+    base_dir = (
+        os.path.dirname(sys.executable)
+        if getattr(sys, "frozen", False)
+        else os.path.dirname(os.path.abspath(__file__))
+    )
+    gloss_dir = os.path.join(base_dir, "glossaries")
+    os.makedirs(gloss_dir, exist_ok=True)
+    return os.path.join(gloss_dir, f"{book_hash}.json")
+
+
+def load_book_glossary(book_hash: str) -> Glossary:
+    path = get_book_glossary_path(book_hash)
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return Glossary.from_json(f.read())
+        except Exception:
+            pass
+    return Glossary()
+
+
+def save_book_glossary(book_hash: str, glossary: Glossary) -> None:
+    path = get_book_glossary_path(book_hash)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(glossary.to_json())

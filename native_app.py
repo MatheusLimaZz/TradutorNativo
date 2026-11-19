@@ -26,6 +26,8 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -38,12 +40,16 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
-from job_store import JobStore
+from book_analyzer import analyze_book, classify_terms_with_llm
+from glossary import Glossary, GlossaryEntry, load_book_glossary, save_book_glossary
+from job_store import JobStore, compute_file_hash
 from mobi_processor import find_ebook_convert
 from pipeline import SUPPORTED_EXTENSIONS, list_book_units, translate_book
 from providers import (
@@ -53,8 +59,11 @@ from providers import (
     reset_default_profiles,
     save_profiles,
 )
+from qa import check_segment, run_qa_batch
 from translator_engine import (
     BaseTranslator,
+    GoogleBatchTranslator,
+    HybridTranslator,
     LMStudioTranslator,
     OllamaTranslator,
     OpenAICompatibleTranslator,
@@ -739,6 +748,329 @@ class PreviewDialog(QDialog):
         layout.addLayout(bottom_row)
 
 
+class BookGlossaryDialog(QDialog):
+    """Interactive pre-translation decision panel for book glossary management."""
+
+    def __init__(self, book_path: str, book_hash: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.book_path = book_path
+        self.book_hash = book_hash
+        self.glossary: Glossary = load_book_glossary(book_hash)
+        self.analysis_result = None
+        self.setWindowTitle("Glossário Estruturado do Livro")
+        self.resize(880, 560)
+        self._init_ui()
+        self._load_table()
+
+    def _init_ui(self) -> None:
+        layout = QVBoxLayout(self)
+
+        top_row = QHBoxLayout()
+        base_name = os.path.basename(self.book_path)
+        self.lbl_info = QLabel(f"<b>Livro:</b> {base_name}")
+        self.lbl_info.setStyleSheet("color: #38bdf8;")
+        top_row.addWidget(self.lbl_info)
+        top_row.addStretch(1)
+
+        self.btn_analyze = QPushButton("1. Analisar Livro (Estatístico)")
+        self.btn_analyze.clicked.connect(self._run_analysis)
+        self.btn_ai_classify = QPushButton("2. Classificar com IA")
+        self.btn_ai_classify.clicked.connect(self._run_ai_classification)
+        self.btn_bulk = QPushButton("Aplicar em Massa...")
+        self.btn_bulk.clicked.connect(self._apply_bulk_strategy)
+
+        top_row.addWidget(self.btn_analyze)
+        top_row.addWidget(self.btn_ai_classify)
+        top_row.addWidget(self.btn_bulk)
+        layout.addLayout(top_row)
+
+        self.table = QTableWidget()
+        self.table.setColumnCount(7)
+        self.table.setHorizontalHeaderLabels([
+            "Termo Original (Source)",
+            "Freq.",
+            "Categoria",
+            "Estratégia",
+            "Tradução (Target)",
+            "Gênero",
+            "Nota",
+        ])
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.table, 1)
+
+        btn_row_table = QHBoxLayout()
+        self.btn_add_term = QPushButton("+ Adicionar Termo")
+        self.btn_add_term.clicked.connect(self._add_term)
+        self.btn_remove_term = QPushButton("- Remover Selecionado")
+        self.btn_remove_term.clicked.connect(self._remove_term)
+        btn_row_table.addWidget(self.btn_add_term)
+        btn_row_table.addWidget(self.btn_remove_term)
+        btn_row_table.addStretch(1)
+        layout.addLayout(btn_row_table)
+
+        bottom_row = QHBoxLayout()
+        self.btn_export = QPushButton("Exportar p/ Série...")
+        self.btn_export.clicked.connect(self._export_series)
+        self.btn_import = QPushButton("Importar de Série...")
+        self.btn_import.clicked.connect(self._import_series)
+        bottom_row.addWidget(self.btn_export)
+        bottom_row.addWidget(self.btn_import)
+        bottom_row.addStretch(1)
+
+        self.btn_save = QPushButton("Salvar Glossário")
+        self.btn_save.setObjectName("btnPrimary")
+        self.btn_save.clicked.connect(self._save_and_close)
+        self.btn_cancel = QPushButton("Cancelar")
+        self.btn_cancel.clicked.connect(self.reject)
+        bottom_row.addWidget(self.btn_save)
+        bottom_row.addWidget(self.btn_cancel)
+        layout.addLayout(bottom_row)
+
+    def _load_table(self) -> None:
+        self.table.setRowCount(0)
+        for entry in self.glossary.entries:
+            self._add_row_for_entry(entry, freq=1)
+
+    def _add_row_for_entry(self, entry: GlossaryEntry, freq: int = 1) -> None:
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+
+        item_src = QTableWidgetItem(entry.source)
+        item_freq = QTableWidgetItem(str(freq))
+        item_freq.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        combo_cat = QComboBox()
+        for cat in ["person", "place", "technique", "idiom", "term"]:
+            combo_cat.addItem(cat, cat)
+        if entry.category in ["person", "place", "technique", "idiom", "term"]:
+            combo_cat.setCurrentText(entry.category)
+
+        combo_strat = QComboBox()
+        combo_strat.addItem("keep (manter original)", "keep")
+        combo_strat.addItem("translate (traduzir)", "translate")
+        combo_strat.addItem("adapt (adaptar)", "adapt")
+        if entry.strategy in ("keep", "translate", "adapt"):
+            idx = 0 if entry.strategy == "keep" else (1 if entry.strategy == "translate" else 2)
+            combo_strat.setCurrentIndex(idx)
+
+        edit_tgt = QLineEdit(entry.target)
+
+        combo_gen = QComboBox()
+        combo_gen.addItem("—", "")
+        combo_gen.addItem("m (masc.)", "m")
+        combo_gen.addItem("f (fem.)", "f")
+        if entry.gender in ("m", "f"):
+            combo_gen.setCurrentIndex(1 if entry.gender == "m" else 2)
+
+        edit_note = QLineEdit(entry.note)
+
+        self.table.setItem(row, 0, item_src)
+        self.table.setItem(row, 1, item_freq)
+        self.table.setCellWidget(row, 2, combo_cat)
+        self.table.setCellWidget(row, 3, combo_strat)
+        self.table.setCellWidget(row, 4, edit_tgt)
+        self.table.setCellWidget(row, 5, combo_gen)
+        self.table.setCellWidget(row, 6, edit_note)
+
+    def _run_analysis(self) -> None:
+        self.btn_analyze.setEnabled(False)
+        self.btn_analyze.setText("Analisando livro...")
+        QApplication.processEvents()
+        try:
+            res = analyze_book(self.book_path, top_limit=300)
+            self.analysis_result = res
+            existing_sources = {
+                self.table.item(r, 0).text().strip().lower()
+                for r in range(self.table.rowCount())
+                if self.table.item(r, 0)
+            }
+            added = 0
+            for term_occ in res.top_terms:
+                if term_occ.term.lower() not in existing_sources:
+                    strat = "keep" if term_occ.category_hint == "person" else "translate"
+                    tgt = term_occ.term if strat == "keep" else ""
+                    entry = GlossaryEntry(
+                        source=term_occ.term,
+                        target=tgt,
+                        strategy=strat,
+                        category=term_occ.category_hint,
+                    )
+                    self._add_row_for_entry(entry, freq=term_occ.frequency)
+                    existing_sources.add(term_occ.term.lower())
+                    added += 1
+            QMessageBox.information(
+                self, "Análise Concluída", f"Foram adicionados {added} termos/entidades detectados no livro!"
+            )
+        finally:
+            self.btn_analyze.setEnabled(True)
+            self.btn_analyze.setText("1. Analisar Livro (Estatístico)")
+
+    def _run_ai_classification(self) -> None:
+        if not self.analysis_result:
+            QMessageBox.warning(self, "Aviso", "Execute a análise estatística primeiro (Passo 1).")
+            return
+        profiles = load_profiles()
+        if not profiles:
+            QMessageBox.warning(self, "Aviso", "Nenhum perfil de IA configurado.")
+            return
+
+        active_prof = profiles[0]
+        self.btn_ai_classify.setEnabled(False)
+        self.btn_ai_classify.setText("Classificando com IA...")
+        QApplication.processEvents()
+        try:
+            classified = classify_terms_with_llm(self.analysis_result, active_prof, top_n=150)
+            if not classified:
+                QMessageBox.warning(self, "Aviso", "A IA não retornou classificações.")
+                return
+
+            class_map = {e.source.lower(): e for e in classified}
+            for r in range(self.table.rowCount()):
+                src_item = self.table.item(r, 0)
+                if not src_item:
+                    continue
+                src = src_item.text().strip().lower()
+                if src in class_map:
+                    match = class_map[src]
+                    cat_widget = self.table.cellWidget(r, 2)
+                    if isinstance(cat_widget, QComboBox) and match.category:
+                        cat_widget.setCurrentText(match.category)
+                    strat_widget = self.table.cellWidget(r, 3)
+                    if isinstance(strat_widget, QComboBox) and match.strategy:
+                        idx = 0 if match.strategy == "keep" else (1 if match.strategy == "translate" else 2)
+                        strat_widget.setCurrentIndex(idx)
+                    tgt_widget = self.table.cellWidget(r, 4)
+                    if isinstance(tgt_widget, QLineEdit) and match.target:
+                        tgt_widget.setText(match.target)
+                    gen_widget = self.table.cellWidget(r, 5)
+                    if isinstance(gen_widget, QComboBox) and match.gender:
+                        idx = 1 if match.gender == "m" else (2 if match.gender == "f" else 0)
+                        gen_widget.setCurrentIndex(idx)
+
+            QMessageBox.information(
+                self, "Sucesso", f"{len(classified)} termos foram classificados pela IA!"
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Erro na Classificação", f"Falha ao chamar IA: {exc}")
+        finally:
+            self.btn_ai_classify.setEnabled(True)
+            self.btn_ai_classify.setText("2. Classificar com IA")
+
+    def _apply_bulk_strategy(self) -> None:
+        cat, ok = QInputDialog.getItem(
+            self,
+            "Aplicar Estratégia em Massa",
+            "Selecione a categoria alvo:",
+            ["person", "place", "technique", "idiom", "term"],
+            0,
+            False,
+        )
+        if not ok:
+            return
+        strat, ok = QInputDialog.getItem(
+            self,
+            "Aplicar Estratégia em Massa",
+            f"Definir estratégia para todos da categoria '{cat}':",
+            ["keep (manter original)", "translate (traduzir)", "adapt (adaptar)"],
+            0,
+            False,
+        )
+        if not ok:
+            return
+        target_idx = 0 if "keep" in strat else (1 if "translate" in strat else 2)
+        count = 0
+        for r in range(self.table.rowCount()):
+            cat_widget = self.table.cellWidget(r, 2)
+            strat_widget = self.table.cellWidget(r, 3)
+            if isinstance(cat_widget, QComboBox) and cat_widget.currentText() == cat:
+                if isinstance(strat_widget, QComboBox):
+                    strat_widget.setCurrentIndex(target_idx)
+                    count += 1
+        QMessageBox.information(self, "Aplicado", f"Estratégia aplicada a {count} termos da categoria '{cat}'.")
+
+    def _add_term(self) -> None:
+        entry = GlossaryEntry(source="Novo Termo", target="", strategy="translate")
+        self._add_row_for_entry(entry, freq=1)
+
+    def _remove_term(self) -> None:
+        selected_rows = sorted({idx.row() for idx in self.table.selectedIndexes()}, reverse=True)
+        for r in selected_rows:
+            self.table.removeRow(r)
+
+    def _collect_entries(self) -> list[GlossaryEntry]:
+        entries: list[GlossaryEntry] = []
+        for r in range(self.table.rowCount()):
+            src_item = self.table.item(r, 0)
+            if not src_item or not src_item.text().strip():
+                continue
+            src = src_item.text().strip()
+            cat_widget = self.table.cellWidget(r, 2)
+            cat = cat_widget.currentText() if isinstance(cat_widget, QComboBox) else ""
+            strat_widget = self.table.cellWidget(r, 3)
+            strat = strat_widget.currentData() if isinstance(strat_widget, QComboBox) else "translate"
+            tgt_widget = self.table.cellWidget(r, 4)
+            tgt = tgt_widget.text().strip() if isinstance(tgt_widget, QLineEdit) else ""
+            if not tgt and strat == "keep":
+                tgt = src
+            gen_widget = self.table.cellWidget(r, 5)
+            gen = gen_widget.currentData() if isinstance(gen_widget, QComboBox) else ""
+            note_widget = self.table.cellWidget(r, 6)
+            note = note_widget.text().strip() if isinstance(note_widget, QLineEdit) else ""
+            entries.append(GlossaryEntry(
+                source=src,
+                target=tgt,
+                strategy=strat,
+                category=cat,
+                gender=gen,
+                note=note,
+            ))
+        return entries
+
+    def _export_series(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Exportar Glossário de Série", "serie_glossario.json", "Arquivos JSON (*.json)"
+        )
+        if path:
+            entries = self._collect_entries()
+            g = Glossary(entries=entries, global_rules=self.glossary.global_rules)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(g.to_json())
+            QMessageBox.information(self, "Exportado", f"Glossário exportado com sucesso para: {path}")
+
+    def _import_series(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Importar Glossário de Série", "", "Arquivos JSON (*.json)"
+        )
+        if path:
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    imported = Glossary.from_json(f.read())
+            except Exception as exc:
+                QMessageBox.critical(self, "Erro", f"Não foi possível ler o arquivo: {exc}")
+                return
+
+            reply = QMessageBox.question(
+                self,
+                "Mesclar Glossário",
+                "Deseja sobrescrever termos existentes se houver conflito? (Escolha 'Não' para manter os termos atuais)",
+            )
+            overwrite = reply == QMessageBox.StandardButton.Yes
+
+            current_entries = self._collect_entries()
+            cur_g = Glossary(entries=current_entries, global_rules=self.glossary.global_rules)
+            cur_g.merge(imported, overwrite=overwrite)
+            self.glossary = cur_g
+            self._load_table()
+            QMessageBox.information(self, "Mesclagem Concluída", f"Glossário mesclado com {len(self.glossary.entries)} termos totais.")
+
+    def _save_and_close(self) -> None:
+        entries = self._collect_entries()
+        self.glossary.entries = entries
+        save_book_glossary(self.book_hash, self.glossary)
+        self.accept()
+
+
 class DropZoneFrame(QFrame):
     file_dropped = Signal(str)
     clicked = Signal()
@@ -794,6 +1126,7 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
 
         self.cache = TranslationCache()
+        self.job_store = JobStore(self.cache.db_path)
         self.selected_input_path: Optional[str] = None
         self.last_output_path: Optional[str] = None
         self.ollama_models: list[str] = []
@@ -802,6 +1135,10 @@ class MainWindow(QMainWindow):
         self.pull_worker: Optional[OllamaPullWorker] = None
         self.trans_worker: Optional[TranslationWorker] = None
         self.trans_started_at: float = 0.0
+        self._qa_problematic_segments: list[dict] = []
+        self._qa_affected_chapters: list[int] = []
+        self._qa_current_job_id: Optional[str] = None
+        self._active_glossary: Optional[Glossary] = None
 
         self._build_ui()
         self._load_saved_settings()
@@ -922,6 +1259,7 @@ class MainWindow(QMainWindow):
         cfg_grid.addWidget(QLabel("Motor de Tradução:"), 0, 0)
         self.engine_combo = QComboBox()
         self.engine_combo.addItem("Google Translate (Gratuito — Ultra Rápido 8x Paralelo)", "google")
+        self.engine_combo.addItem("Híbrido (Google Rápido + Revisão IA)", "hybrid")
         self.engine_combo.addItem("Provedor em Nuvem / OpenAI (Gemini, Groq, OpenRouter...)", "openai_compat")
         self.engine_combo.addItem("Ollama (IA Local — Melhor Qualidade Literária)", "ollama")
         self.engine_combo.addItem("LM Studio (IA Local — Servidor :1234)", "lmstudio")
@@ -996,12 +1334,18 @@ class MainWindow(QMainWindow):
 
         self.lbl_glossary = QLabel("Glossário / Instruções p/ IA (opcional):")
         cfg_grid.addWidget(self.lbl_glossary, 3, 0, Qt.AlignmentFlag.AlignTop)
+        gloss_row = QHBoxLayout()
         self.glossary_edit = QPlainTextEdit()
         self.glossary_edit.setMaximumHeight(64)
         self.glossary_edit.setPlaceholderText(
             "Ex.: Não traduza nomes próprios como 'Li Ximing'. Traduza 'Dharma Artifact' como 'Artefato do Dharma'."
         )
-        cfg_grid.addWidget(self.glossary_edit, 3, 1, 1, 3)
+        gloss_row.addWidget(self.glossary_edit, 1)
+        self.btn_manage_glossary = QPushButton("Gerenciar Termos\ndo Livro...")
+        self.btn_manage_glossary.setToolTip("Abrir painel visual de termos, entidades e glossário deste livro")
+        self.btn_manage_glossary.clicked.connect(self._open_glossary_dialog)
+        gloss_row.addWidget(self.btn_manage_glossary)
+        cfg_grid.addLayout(gloss_row, 3, 1, 1, 3)
 
         cfg_grid.addWidget(QLabel("Intervalo:"), 4, 0)
         range_row = QHBoxLayout()
@@ -1113,9 +1457,15 @@ class MainWindow(QMainWindow):
         self.btn_save_as.hide()
         self.btn_save_as.clicked.connect(self._save_copy_as)
 
+        self.btn_retranslate_qa = QPushButton("Retraduzir Problemáticos (QA)")
+        self.btn_retranslate_qa.setObjectName("btnWarning")
+        self.btn_retranslate_qa.hide()
+        self.btn_retranslate_qa.clicked.connect(self._retranslate_qa)
+
         prog_btns.addWidget(self.btn_cancel)
         prog_btns.addWidget(self.btn_show_file)
         prog_btns.addWidget(self.btn_save_as)
+        prog_btns.addWidget(self.btn_retranslate_qa)
         prog_btns.addStretch(1)
         prog_layout.addLayout(prog_btns)
 
@@ -1303,17 +1653,23 @@ class MainWindow(QMainWindow):
 
     def _on_engine_changed(self) -> None:
         eng = self.engine_combo.currentData()
-        is_openai = eng == "openai_compat"
+        is_openai = eng in ("openai_compat", "hybrid")
         is_local_llm = eng in ("ollama", "lmstudio")
 
         self.lbl_model.setVisible(is_local_llm)
         self.model_combo.setVisible(is_local_llm)
         self.lbl_provider.setVisible(is_openai)
         self.provider_widget.setVisible(is_openai)
+        if eng == "hybrid":
+            self.lbl_provider.setText("Revisor IA:")
+        else:
+            self.lbl_provider.setText("Perfil:")
 
         # Glossário disponível para todos os motores (inclusive Google via T1.4)
         self.lbl_glossary.setVisible(True)
         self.glossary_edit.setVisible(True)
+        if hasattr(self, "btn_manage_glossary"):
+            self.btn_manage_glossary.setVisible(True)
 
         if is_local_llm:
             self._populate_model_combo()
@@ -1350,6 +1706,18 @@ class MainWindow(QMainWindow):
         if ok:
             self.refresh_status()
 
+    def _open_glossary_dialog(self) -> None:
+        if not self.selected_input_path or not os.path.exists(self.selected_input_path):
+            QMessageBox.warning(
+                self, "Arquivo necessário", "Selecione ou arraste um arquivo (.epub, .pdf, .mobi ou .azw3) primeiro."
+            )
+            return
+        book_hash = compute_file_hash(self.selected_input_path)
+        dlg = BookGlossaryDialog(self.selected_input_path, book_hash, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            g = load_book_glossary(book_hash)
+            self.lbl_units_info.setText(f"Glossário do livro atualizado ({len(g.entries)} termos).")
+
     def _start_preview(self) -> None:
         if not self.selected_input_path or not os.path.exists(self.selected_input_path):
             QMessageBox.warning(
@@ -1375,8 +1743,15 @@ class MainWindow(QMainWindow):
         snippet = candidates[0] if candidates else max(all_texts, key=lambda t: len(t.strip()))
 
         engine = self.engine_combo.currentData()
-        provider_profile = self.provider_combo.currentData() if engine == "openai_compat" else None
+        provider_profile = self.provider_combo.currentData() if engine in ("openai_compat", "hybrid") else None
         model_name = self.model_combo.currentText().strip()
+
+        book_hash = compute_file_hash(self.selected_input_path)
+        active_glossary = load_book_glossary(book_hash)
+        quick_notes = self.glossary_edit.toPlainText().strip()
+        if quick_notes:
+            quick_gloss = Glossary.from_text(quick_notes)
+            active_glossary.merge(quick_gloss, overwrite=True)
 
         try:
             translator = build_translator(
@@ -1387,7 +1762,7 @@ class MainWindow(QMainWindow):
                 ollama_model=model_name or "qwen2.5:7b",
                 lmstudio_url=self.lmstudio_url_edit.text().strip() or LMStudioTranslator.DEFAULT_URL,
                 lmstudio_model=model_name or "local-model",
-                glossary=self.glossary_edit.toPlainText(),
+                glossary=active_glossary,
                 cache=self.cache,
                 provider_profile=provider_profile,
                 editorial_ptbr=self.editorial_chk.isChecked(),
@@ -1429,7 +1804,7 @@ class MainWindow(QMainWindow):
         model_name = self.model_combo.currentText().strip()
         provider_profile = None
 
-        if engine == "openai_compat":
+        if engine in ("openai_compat", "hybrid"):
             provider_profile = self.provider_combo.currentData()
             if not provider_profile:
                 QMessageBox.warning(
@@ -1477,6 +1852,14 @@ class MainWindow(QMainWindow):
         out_ext = ext if ext not in (".mobi", ".azw3") else f".{mobi_fmt}"
         output_path = resolve_clean_output_path(out_dir, stem, out_ext, chapter_range=chapter_range)
 
+        book_hash = compute_file_hash(self.selected_input_path)
+        active_glossary = load_book_glossary(book_hash)
+        quick_notes = self.glossary_edit.toPlainText().strip()
+        if quick_notes:
+            quick_gloss = Glossary.from_text(quick_notes)
+            active_glossary.merge(quick_gloss, overwrite=True)
+        self._active_glossary = active_glossary
+
         settings = {
             "engine": engine,
             "ollama_url": ollama_url,
@@ -1489,7 +1872,7 @@ class MainWindow(QMainWindow):
             "target_lang": self.target_combo.currentData(),
             "mobi_output_format": mobi_fmt,
             "bilingual": self.bilingual_check.isChecked(),
-            "glossary": self.glossary_edit.toPlainText(),
+            "glossary": active_glossary,
             "chapter_range": chapter_range,
         }
 
@@ -1548,6 +1931,55 @@ class MainWindow(QMainWindow):
         self.btn_show_file.show()
         self.btn_save_as.show()
         self.refresh_status()
+
+        # QA check over completed translation
+        try:
+            book_hash = compute_file_hash(self.selected_input_path)
+            latest_job = self.job_store.get_latest_job(book_hash)
+            if latest_job:
+                job_id = latest_job["job_id"]
+                segments = self.job_store.get_all_segments(job_id)
+                if segments:
+                    keys = [s["cache_key"] for s in segments]
+                    cached = self.cache.get_many(keys)
+                    seg_tuples = [(s["cache_key"], s["source_text"], cached.get(s["cache_key"]) or "") for s in segments]
+                    qa_res = run_qa_batch(seg_tuples, glossary=getattr(self, "_active_glossary", None))
+                    if qa_res["total_problematic"] > 0:
+                        self._qa_problematic_segments = qa_res["problematic"]
+                        self._qa_affected_chapters = sorted({
+                            s["chapter"] for s in segments
+                            if any(p["cache_key"] == s["cache_key"] for p in qa_res["problematic"])
+                        })
+                        self._qa_current_job_id = job_id
+                        issues_summary = ", ".join(f"{k}: {v}" for k, v in qa_res["issue_counts"].items())
+                        self.logs_edit.appendPlainText(
+                            f"[QA] Detectados {qa_res['total_problematic']} segmentos problemáticos em {len(self._qa_affected_chapters)} capítulos ({issues_summary})."
+                        )
+                        self.btn_retranslate_qa.setText(f"Retraduzir Problemáticos ({qa_res['total_problematic']})")
+                        self.btn_retranslate_qa.show()
+                    else:
+                        self._qa_problematic_segments = []
+                        self._qa_affected_chapters = []
+                        self.btn_retranslate_qa.hide()
+                        self.logs_edit.appendPlainText(
+                            f"[QA] Validação concluída: 100% dos {qa_res['total_checked']} segmentos conformes!"
+                        )
+        except Exception as exc:
+            self.logs_edit.appendPlainText(f"[QA] Aviso: não foi possível executar QA automático: {exc}")
+
+    def _retranslate_qa(self) -> None:
+        if not self._qa_problematic_segments:
+            return
+        keys_to_delete = [p["cache_key"] for p in self._qa_problematic_segments]
+        self.cache.delete_many(keys_to_delete)
+        if hasattr(self, "_qa_current_job_id") and self._qa_current_job_id:
+            for ch in self._qa_affected_chapters:
+                self.job_store.set_chapter_status(self._qa_current_job_id, ch, "pending")
+        self.logs_edit.appendPlainText(
+            f"[QA] {len(keys_to_delete)} chaves problemáticas removidas do cache. Reprocessando capítulos {self._qa_affected_chapters}..."
+        )
+        self.btn_retranslate_qa.hide()
+        self._start_translation()
 
     def _on_translation_cancelled(self) -> None:
         self.btn_start.setEnabled(True)

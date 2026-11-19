@@ -14,17 +14,22 @@ import pymupdf as fitz
 from bs4 import BeautifulSoup
 
 import native_app
+from book_analyzer import analyze_book
 from epub_processor import protect_inline_tags, restore_inline_tags, translate_epub
 from glossary import Glossary, GlossaryEntry
 from job_store import JobStore
 from mobi_processor import find_ebook_convert, translate_mobi
 from pdf_processor import translate_pdf
 from pipeline import translate_book
+from providers import ProviderProfile
+from qa import check_segment, run_qa_batch
 from translator_engine import (
     BaseTranslator,
     GoogleBatchTranslator,
+    HybridTranslator,
     LMStudioTranslator,
     OllamaTranslator,
+    OpenAICompatibleTranslator,
     TranslationCache,
 )
 
@@ -851,6 +856,160 @@ class BookTranslatorTests(unittest.TestCase):
 
         # Reset
         GoogleBatchTranslator._consecutive_429 = 0
+
+    def test_book_analyzer_statistical(self) -> None:
+        """Statistical analyzer extracts capitalized entities mid-sentence and filters stopwords."""
+        epub_path = os.path.join(self.tmpdir, "test_analyzer.epub")
+        # Build synthetic epub
+        with zipfile.ZipFile(epub_path, "w") as z:
+            z.writestr("mimetype", "application/epub+zip")
+            z.writestr(
+                "META-INF/container.xml",
+                """<?xml version="1.0"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+                </container>""",
+            )
+            z.writestr(
+                "content.opf",
+                """<?xml version="1.0" encoding="utf-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+                  <manifest>
+                    <item id="c1" href="chap1.html" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine><itemref idref="c1"/></spine>
+                </package>""",
+            )
+            html = """<html><body>
+            <p>The ancient sect was located in the mountains. He met Li Ximing near the stream.</p>
+            <p>Later, Li Ximing brandished the Sword of Heaven. She watched from afar.</p>
+            <p>It was rumored that Li Ximing possessed great courage and a <em>Golden Bell</em>.</p>
+            </body></html>"""
+            z.writestr("chap1.html", html)
+
+        res = analyze_book(epub_path, top_limit=50)
+        terms = [t.term for t in res.top_terms]
+        self.assertIn("Li Ximing", terms)
+        # Verify stopwords like "The", "He", "She", "It" are filtered
+        self.assertNotIn("The", terms)
+        self.assertNotIn("He", terms)
+        self.assertNotIn("She", terms)
+
+    def test_qa_validation(self) -> None:
+        """Verify QA heuristics identify translation defects accurately."""
+        # 1. Empty translation
+        issues_empty = check_segment("Non-empty source", "")
+        self.assertTrue(any("vazia" in i.lower() for i in issues_empty))
+
+        # 2. Identical text
+        issues_id = check_segment("This is a fairly long sentence in English.", "This is a fairly long sentence in English.")
+        self.assertTrue(any("idêntico" in i.lower() for i in issues_id))
+
+        # 3. Mismatched tags
+        issues_tags = check_segment("Hello <t0>world</t0>", "Olá mundo")
+        self.assertTrue(any("tags" in i.lower() for i in issues_tags))
+
+        # 4. Glued punctuation
+        issues_punct = check_segment("First sentence. Second sentence.", "Primeira frase.Segunda frase.")
+        self.assertTrue(any("colada" in i.lower() for i in issues_punct))
+
+        # 5. Length ratio anomaly
+        issues_ratio = check_segment(
+            "This is a relatively substantial sentence designed to test whether the output is abnormally shortened.",
+            "Sim.",
+        )
+        self.assertTrue(any("curta" in i.lower() for i in issues_ratio))
+
+        # 6. Glossary keep term missing
+        g = Glossary([GlossaryEntry(source="Li Ximing", target="Li Ximing", strategy="keep")])
+        issues_gloss = check_segment("Li Ximing entered the hall.", "O guerreiro entrou no salão.", glossary=g)
+        self.assertTrue(any("protegido" in i.lower() for i in issues_gloss))
+
+        # 7. Compliant segment
+        issues_clean = check_segment("Li Ximing entered the hall.", "Li Ximing entrou no salão.", glossary=g)
+        self.assertEqual(len(issues_clean), 0)
+
+        # 8. Batch aggregation
+        batch_data = [
+            ("k1", "Hello <t0>world</t0>", "Olá mundo"),
+            ("k2", "Normal text here.", "Texto normal aqui."),
+        ]
+        report = run_qa_batch(batch_data)
+        self.assertEqual(report["total_checked"], 2)
+        self.assertEqual(report["total_problematic"], 1)
+
+    def test_hybrid_translator_success_and_fallback(self) -> None:
+        """HybridTranslator uses Google draft and refines via LLM, falling back gracefully on failure."""
+        profile = ProviderProfile(
+            id="rev-test",
+            name="Reviewer",
+            base_url="http://mock-rev/v1",
+            model="rev-model",
+            workers=1,
+            temperature=0.2,
+            cache_namespace="rev",
+        )
+        ht = HybridTranslator(
+            reviewer_profile=profile,
+            cache=self.cache,
+        )
+        self.assertEqual(ht.model_id, "google+rev-model")
+
+        # Case 1: Successful revision
+        with patch.object(ht.google, "translate_batch", return_value=["Li Ximing foi para a floresta."]):
+            with patch.object(
+                ht.reviewer,
+                "_call_chat",
+                return_value='<seg id="0">Li Ximing adentrou a floresta com calma.</seg>',
+            ):
+                out = ht.translate_batch(["Li Ximing went into the forest."])
+        self.assertEqual(out[0], "Li Ximing adentrou a floresta com calma.")
+
+        # Case 2: Reviewer failure / invalid tags -> graceful fallback to Google draft
+        with patch.object(ht.google, "translate_batch", return_value=["Rascunho do Google mantido."]):
+            with patch.object(ht.reviewer, "_call_chat", side_effect=Exception("API Error")):
+                out_fb = ht.translate_batch(["Google draft preserved."])
+        self.assertEqual(out_fb[0], "Rascunho do Google mantido.")
+
+    def test_preceding_context_injection(self) -> None:
+        """Preceding context from earlier segments is injected into OpenAI-compatible prompt."""
+        translator = OpenAICompatibleTranslator(
+            base_url="http://localhost:11434/v1",
+            model="test-llm",
+            cache=self.cache,
+        )
+        translator._current_ordered_texts = ["First line.", "Second line.", "Third line."]
+        translator._current_results = ["Primeira linha.", "Segunda linha.", None]
+        translator._current_core_to_first_idx = {"Third line.": 2}
+
+        seen_payloads = []
+
+        class MockResponse:
+            status_code = 200
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {
+                    "choices": [
+                        {"message": {"content": '<seg id="0">Terceira linha.</seg>'}}
+                    ]
+                }
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            seen_payloads.append(json)
+            return MockResponse()
+
+        with patch("requests.post", side_effect=fake_post):
+            res = translator._translate_group(["Third line."])
+
+        self.assertEqual(res[0], "Terceira linha.")
+        self.assertTrue(len(seen_payloads) > 0)
+        user_content = seen_payloads[0]["messages"][1]["content"]
+        self.assertIn("Contexto anterior", user_content)
+        self.assertIn("First line.", user_content)
+        self.assertIn("Segunda linha.", user_content)
 
 
 if __name__ == "__main__":

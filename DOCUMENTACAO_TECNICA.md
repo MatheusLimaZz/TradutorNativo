@@ -211,13 +211,73 @@ Saída verificada em: `dist\TradutorNativo\TradutorNativo.exe` (executável gera
 
 ---
 
-## 7. Próximos Passos (Fase 2 e Fase 3)
+## 7. Fase 2 (Qualidade Máxima) — Detalhamento e Decisões de Arquitetura
+
+### 7.1. Analisador Estatístico de Entidades e Termos (`book_analyzer.py`)
+- **Varredura Instantânea (< 2s):** O módulo `_extract_raw_texts()` realiza leitura direta dos arquivos HTML/XHTML compactados no EPUB (ou blocos do PDF via PyMuPDF) sem inflar arquivos no disco ou instanciar processadores pesados.
+- **Detecção Fora de Início de Frase:** Para evitar falsos positivos com a primeira palavra de sentenças, as frases são segmentadas por `SENTENCE_SPLIT_REGEX` e a primeira palavra de cada oração é descartada na contagem de entidades.
+- **Extração de N-Gramas Capitalizados (1 a 4 palavras):** Agrupa sequências contíguas como `"Li Ximing"`, `"Sword of Heaven"`, `"Golden Bell"`.
+- **Filtro de Stopwords em Inglês:** Um conjunto embutido com 120+ stopwords comuns em inglês (I, The, He, She, It, What, There...) é verificado e ignorado caso ocorra isoladamente.
+- **Destaques Tipográficos:** Termos em tags de ênfase (`<em>`, `<i>`) e aspas simples são extraídos como candidatos a jargões técnicos ou feitiços.
+- **Armazenamento de Contexto:** Cada termo detectado mantém até 2 frases de ocorrência real para orientar o usuário e a IA na etapa seguinte.
+
+### 7.2. Classificação Assistida por IA (`classify_terms_with_llm`)
+- **Batching em Único Prompt:** Os top 150 termos mais frequentes com seus contextos são submetidos em lote ao perfil de IA ativo em um prompt estruturado.
+- **Esquema JSON Estrito:** A IA classifica cada termo retornando:
+  - `source`: termo original em inglês
+  - `category`: `"person"`, `"place"`, `"technique"`, `"idiom"` ou `"term"`
+  - `strategy`: `"keep"` (manter inalterado, ex.: nomes próprios), `"translate"` (traduzir) ou `"adapt"`
+  - `target`: sugestão de tradução em português
+  - `gender`: `"m"` (masculino) ou `"f"` (feminino)
+- **Tolerância a Falhas:** Tentativa de correção automática (1 retry) e limpeza de blocos markdown fences (` ```json `).
+
+### 7.3. Painel Interativo de Glossário (`BookGlossaryDialog` & `native_app.py`)
+- **Acesso Direto na Interface:** Botão `"Gerenciar Termos do Livro..."` posicionado ao lado do campo de instruções rápidas.
+- **Tabela Editável (`QTableWidget`):** Exibe Termo, Frequência, Categoria (combo), Estratégia (combo), Tradução sugerida, Gênero e Notas.
+- **Ações em Massa:** Menu `"Aplicar em Massa..."` permite definir rapidamente todos os termos de uma categoria selecionada (ex.: todos `"person"` viram `"keep"`).
+- **Persistência Individual por Livro:** Salvo em `glossaries/<book_hash>.json`. No início de qualquer tradução ou prévia, o glossário do livro é automaticamente carregado e mesclado com as notas rápidas do campo de texto.
+
+### 7.4. Glossário de Séries (`Glossary.merge`)
+- **Exportação/Importação:** Botões `"Exportar p/ Série..."` e `"Importar de Série..."` geram e consomem arquivos JSON portáteis (`serie_<nome>.json`).
+- **Resolução de Conflitos Inteligente:** O método `merge(other, overwrite=False)` permite incorporar termos já padronizados de volumes anteriores da mesma série, perguntando ao usuário se termos conflitantes devem ser sobrescritos ou mantidos.
+
+### 7.5. Injeção de Contexto Narrativo Deslizante (T2.5)
+- **Coerência Literária entre Lotes:** Para modelos LLM (`OpenAICompatibleTranslator` e `OllamaTranslator`), cada lote de tradução injeta no `user_prompt` um bloco especial:
+  ```text
+  [Contexto anterior imediato - NÃO traduzir, apenas referência de continuidade:]
+  - Original: First sentence.
+    Tradução: Primeira frase.
+  - Original: Second sentence.
+    Tradução: Segunda frase.
+
+  [Segmentos a traduzir agora:]
+  <seg id="0">Third sentence.</seg>
+  ```
+- **Rastreamento de Vizinhança:** O pipeline passa `_current_ordered_texts`, `_current_results` e o mapa `_current_core_to_first_idx`.
+- **Decisão Crítica de Arquitetura (Isolamento de Cache):** O contexto anterior **NÃO** entra na chave SHA-256 do cache SQLite (`cache_key`). Motivo: se o contexto alterasse o hash, uma pequena variação ou retradução do parágrafo anterior invalidaria em cascata todos os parágrafos subsequentes do livro inteiro, destruindo o reaproveitamento global do cache.
+
+### 7.6. Módulo de QA Automático e Retradução Focada (`qa.py`)
+- **Heurísticas Automatizadas (`check_segment`):**
+  1. *Tradução vazia*: Detecta se a IA devolveu string em branco.
+  2. *Texto idêntico ao inglês*: Identifica alucinações onde o texto em inglês foi mantido inalterado (para frases $\ge 15$ caracteres).
+  3. *Tags de formatação divergentes*: Divergência entre conjuntos de tags `<t0>`, `</t0>` e `<br/>` entre origem e destino.
+  4. *Pontuação colada*: Identifica ausência de espaço após `.`, `,`, `!`, `?` usando `fix_glued_punctuation`.
+  5. *Anomalia na razão de tamanho*: Para segmentos $\ge 30$ caracteres, alerta se $\text{len(destino)} / \text{len(origem)} < 0.40$ ou $> 2.50$.
+  6. *Conformidade de Glossário*: Garante que termos classificados como `strategy="keep"` estejam presentes no destino.
+- **Botão "Retraduzir Problemáticos (QA)":** Quando detectadas não conformidades pós-tradução, exibe o botão na barra de progresso. Ao clicar, o sistema remove do cache SQLite **apenas** as chaves dos segmentos defeituosos (`cache.delete_many`), redefine o status dos capítulos afetados no `job_store` para `"pending"` e reexecuta o pipeline — todos os segmentos perfeitos são lidos instantaneamente do cache em milissegundos.
+
+### 7.7. Modo Híbrido "Google + Revisão por IA" (`HybridTranslator`)
+- **Melhor Relação Velocidade/Qualidade:** O motor `"hybrid"` traduz primeiro o lote inteiro com a velocidade de 8 threads do Google Translate.
+- **Polimento Editorial Mínimo:** A IA revisora recebe os pares `<src>` e `<draft>` com a instrução estrita de atuar como revisor literário: corrigir fluidez e concordância com o mínimo de alterações necessárias, preservando tags e glossário.
+- **Fallback Resiliente:** Caso a chamada à IA falhe, expire ou devolva tags malformadas, o `HybridTranslator` preserva com 100% de segurança o rascunho do Google, garantindo que o livro nunca seja corrompido ou interrompido.
+- **Namespace de Cache:** Chave gerada com `engine_name="hybrid"` e `model_id="google+<modelo_revisor>"`.
+
+---
+
+## 8. Próximos Passos (Fase 3 — UX ao Vivo e Streaming)
 Consultar a tabela de status no [PLANO_EXECUCAO.md](PLANO_EXECUCAO.md) para prosseguir:
-- **T2.1:** Analisador estatístico prévio (`book_analyzer.py`) para extração rápida de termos e entidades (< 2s).
-- **T2.2:** Classificação assistida por IA para os top 150 termos identificados.
-- **T2.3:** Painel interativo de glossário no Qt (`QTableView` com filtros e ações em massa).
-- **T2.4:** Exportação e importação de glossários de séries (`serie_<nome>.json`).
-- **T2.5:** Injeção de contexto deslizante de 2 parágrafos para modelos de linguagem.
-- **T2.6:** Módulo de QA automático pós-tradução (`qa.py`).
-- **T2.7:** Modo híbrido (Rascunho rápido Google + Revisão e polimento por IA).
-- **Fase 3:** Leitor ao Vivo durante a tradução (`job_segments`), edição rápida em tabela e exportação parcial instantânea (`CacheOnlyTranslator`).
+- **T3.1:** `CacheOnlyTranslator` e botão "Gerar Arquivo Parcial Agora" (exporta os capítulos concluídos até o momento usando cache sem novas requisições).
+- **T3.2:** Leitor ao Vivo ("Ler Agora"): aba de leitura em tempo real com lista de capítulos e visualização Lado a Lado (Original vs Traduzido).
+- **T3.3:** Edição rápida em tabela no Leitor com proteção `manual=1` no SQLite para nunca ser sobrescrita.
+- **T3.4:** Marcadores compactos `[[N]]` com suporte a streaming SSE (`/v1/chat/completions`) para perfis LLM.
+- **T3.5:** Buffer desacoplado de UI com `collections.deque` e timer de 100ms para evitar engasgos gráficos em traduções massivas.

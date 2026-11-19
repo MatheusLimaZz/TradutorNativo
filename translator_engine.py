@@ -72,6 +72,10 @@ class TranslationCache:
                 )
                 """
             )
+            cur = self._conn.execute("PRAGMA table_info(translations)")
+            cols = [r[1] for r in cur.fetchall()]
+            if "manual" not in cols:
+                self._conn.execute("ALTER TABLE translations ADD COLUMN manual INTEGER DEFAULT 0")
             self._conn.commit()
 
     @staticmethod
@@ -112,14 +116,18 @@ class TranslationCache:
                     found[k] = v
         return found
 
-    def set(self, cache_key: str, source_text: str, translated_text: str) -> None:
+    def set(self, cache_key: str, source_text: str, translated_text: str, manual: int = 0) -> None:
         with self._lock:
             self._conn.execute(
                 """
-                INSERT OR REPLACE INTO translations (cache_key, source_text, translated_text)
-                VALUES (?, ?, ?)
+                INSERT INTO translations (cache_key, source_text, translated_text, manual)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    translated_text = excluded.translated_text,
+                    manual = excluded.manual
+                WHERE translations.manual = 0 OR excluded.manual = 1
                 """,
-                (cache_key, source_text, translated_text),
+                (cache_key, source_text, translated_text, manual),
             )
             self._conn.commit()
 
@@ -129,11 +137,31 @@ class TranslationCache:
         with self._lock:
             self._conn.executemany(
                 """
-                INSERT OR REPLACE INTO translations (cache_key, source_text, translated_text)
-                VALUES (?, ?, ?)
+                INSERT INTO translations (cache_key, source_text, translated_text, manual)
+                VALUES (?, ?, ?, 0)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    translated_text = excluded.translated_text
+                WHERE translations.manual = 0
                 """,
                 rows,
             )
+            self._conn.commit()
+
+    def delete(self, cache_key: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM translations WHERE cache_key = ?", (cache_key,))
+            self._conn.commit()
+
+    def delete_many(self, cache_keys: list[str]) -> None:
+        if not cache_keys:
+            return
+        with self._lock:
+            for i in range(0, len(cache_keys), 900):
+                chunk = cache_keys[i : i + 900]
+                placeholders = ",".join("?" for _ in chunk)
+                self._conn.execute(
+                    f"DELETE FROM translations WHERE cache_key IN ({placeholders})", chunk
+                )
             self._conn.commit()
 
     def count(self) -> int:
@@ -342,6 +370,12 @@ class BaseTranslator:
             progress_cb(done_count, total)
 
         if uncached_cores:
+            self._current_ordered_texts = texts
+            self._current_results = results
+            self._current_core_to_first_idx = {
+                core: indices[0] for core, indices in uncached_core_to_indices.items()
+            }
+
             def _on_uncached_progress(done_unique: int, _total_unique: int) -> None:
                 if progress_cb:
                     estimated_done = min(
@@ -527,11 +561,26 @@ class OllamaTranslator(BaseTranslator):
         return text
 
     def _translate_group(self, group: list[str]) -> list[str]:
-        if len(group) == 1:
-            return [self._translate_single(group[0])]
+        context_block = ""
+        if getattr(self, "use_context", True) and hasattr(self, "_current_core_to_first_idx"):
+            first_idx = getattr(self, "_current_core_to_first_idx", {}).get(group[0])
+            if first_idx is not None and first_idx > 0:
+                start = max(0, first_idx - 2)
+                ctx_lines = []
+                for k in range(start, first_idx):
+                    p_src = getattr(self, "_current_ordered_texts", [])[k].strip()
+                    p_dst = getattr(self, "_current_results", [])[k]
+                    p_dst_str = p_dst.strip() if p_dst else "(ainda não traduzido)"
+                    ctx_lines.append(f"- Original: {p_src}\n  Tradução: {p_dst_str}")
+                if ctx_lines:
+                    context_block = (
+                        "[Contexto anterior imediato - NÃO traduzir, apenas referência de continuidade:]\n"
+                        + "\n".join(ctx_lines)
+                        + "\n\n[Segmentos a traduzir agora:]\n"
+                    )
 
         prompt_lines = [f'<seg id="{i}">{txt}</seg>' for i, txt in enumerate(group)]
-        user_prompt = "\n".join(prompt_lines)
+        user_prompt = f"{context_block}" + "\n".join(prompt_lines)
         system_prompt = self._build_system_prompt(single=False, batch_texts=group)
 
         parsed: dict[int, str] = {}
@@ -681,8 +730,16 @@ class OpenAICompatibleTranslator(BaseTranslator):
         target_lang: str = "Português do Brasil",
         glossary: str | Glossary = "",
         cache: Optional[TranslationCache] = None,
+        use_context: bool = True,
+        editorial_ptbr: bool = False,
     ) -> None:
-        super().__init__(source_lang=source_lang, target_lang=target_lang, glossary=glossary, cache=cache)
+        super().__init__(
+            source_lang=source_lang,
+            target_lang=target_lang,
+            glossary=glossary,
+            cache=cache,
+            editorial_ptbr=editorial_ptbr,
+        )
         self.base_url = self._normalize_v1_url(base_url)
         self.api_key = api_key or ""
         self.model = model or "default"
@@ -692,6 +749,7 @@ class OpenAICompatibleTranslator(BaseTranslator):
         self.max_batch_items = int(max_batch_items)
         self.timeout = int(timeout)
         self._cache_namespace = cache_namespace or "openai"
+        self.use_context = bool(use_context)
 
     @property
     def engine_name(self) -> str:
@@ -840,11 +898,26 @@ class OpenAICompatibleTranslator(BaseTranslator):
         return text
 
     def _translate_group(self, group: list[str]) -> list[str]:
-        if len(group) == 1:
-            return [self._translate_single(group[0])]
+        context_block = ""
+        if getattr(self, "use_context", True) and hasattr(self, "_current_core_to_first_idx"):
+            first_idx = getattr(self, "_current_core_to_first_idx", {}).get(group[0])
+            if first_idx is not None and first_idx > 0:
+                start = max(0, first_idx - 2)
+                ctx_lines = []
+                for k in range(start, first_idx):
+                    p_src = getattr(self, "_current_ordered_texts", [])[k].strip()
+                    p_dst = getattr(self, "_current_results", [])[k]
+                    p_dst_str = p_dst.strip() if p_dst else "(ainda não traduzido)"
+                    ctx_lines.append(f"- Original: {p_src}\n  Tradução: {p_dst_str}")
+                if ctx_lines:
+                    context_block = (
+                        "[Contexto anterior imediato - NÃO traduzir, apenas referência de continuidade:]\n"
+                        + "\n".join(ctx_lines)
+                        + "\n\n[Segmentos a traduzir agora:]\n"
+                    )
 
         prompt_lines = [f'<seg id="{i}">{txt}</seg>' for i, txt in enumerate(group)]
-        user_prompt = "\n".join(prompt_lines)
+        user_prompt = f"{context_block}" + "\n".join(prompt_lines)
         system_prompt = self._build_system_prompt(single=False, batch_texts=group)
 
         parsed: dict[int, str] = {}
@@ -1328,6 +1401,112 @@ class GoogleBatchTranslator(BaseTranslator):
         return output
 
 
+class HybridTranslator(BaseTranslator):
+    """Hybrid translation engine: Google Translate draft + LLM contextual revision."""
+
+    engine_name = "hybrid"
+
+    def __init__(
+        self,
+        reviewer_profile: Any,
+        source_lang: str = "auto",
+        target_lang: str = "Português do Brasil",
+        glossary: str | Glossary = "",
+        cache: Optional[TranslationCache] = None,
+        editorial_ptbr: bool = False,
+    ) -> None:
+        super().__init__(
+            source_lang=source_lang,
+            target_lang=target_lang,
+            glossary=glossary,
+            cache=cache,
+            editorial_ptbr=editorial_ptbr,
+        )
+        self.reviewer_profile = reviewer_profile
+        self.reviewer_model = getattr(reviewer_profile, "model", "default")
+        self.google = GoogleBatchTranslator(
+            source_lang=source_lang,
+            target_lang=target_lang,
+            glossary=glossary,
+            cache=cache,
+            editorial_ptbr=False,
+        )
+        self.reviewer = OpenAICompatibleTranslator(
+            base_url=getattr(reviewer_profile, "base_url", "http://localhost:11434/v1"),
+            api_key=reviewer_profile.get_api_key() if hasattr(reviewer_profile, "get_api_key") else "",
+            model=self.reviewer_model,
+            temperature=getattr(reviewer_profile, "temperature", 0.2),
+            workers=getattr(reviewer_profile, "workers", 2),
+            cache=None,
+            editorial_ptbr=False,
+        )
+
+    @property
+    def model_id(self) -> str:
+        return f"google+{self.reviewer_model}"
+
+    def _review_group(self, group: list[tuple[str, str]]) -> list[str]:
+        prompt_lines = [
+            f'<seg id="{i}"><src>{src}</src><draft>{draft}</draft></seg>'
+            for i, (src, draft) in enumerate(group)
+        ]
+        user_prompt = "\n".join(prompt_lines)
+        system_prompt = (
+            "You are an expert literary translation editor and proofreader. "
+            "You receive pairs of source sentences (<src>) and draft machine translations (<draft>). "
+            f"Polish and refine the draft translation into natural, fluent {self.target_lang} with minimal edits, "
+            "fixing unnatural phrasing and grammatical agreement while strictly preserving glossary terms "
+            "and all placeholder tags like <t0>, </t0>, <br0/>.\n"
+            'Return ONLY <seg id="N">revised text</seg> blocks for each segment. No markdown code fences.'
+        )
+
+        parsed: dict[int, str] = {}
+        try:
+            raw = self.reviewer._call_chat(system_prompt, user_prompt)
+            clean = _strip_code_fences(raw)
+            for match in re.finditer(r'<seg\s+id=[\"\']?(\d+)[\"\']?\s*>([\s\S]*?)</seg>', clean):
+                idx = int(match.group(1))
+                if 0 <= idx < len(group):
+                    parsed[idx] = match.group(2).strip()
+        except Exception as exc:
+            _log_event(f"[hybrid] Falha na revisão por IA ({exc}). Mantendo rascunho do Google.")
+            parsed = {}
+
+        output = []
+        for i, (_src, draft) in enumerate(group):
+            if i in parsed and parsed[i]:
+                output.append(parsed[i])
+            else:
+                output.append(draft)
+        return output
+
+    def _translate_uncached(
+        self,
+        items: list[str],
+        cancel_check: Optional[Callable[[], bool]] = None,
+        batch_progress_cb: Optional[Callable[[int, int], None]] = None,
+        on_batch_translated: Optional[Callable[[list[str], list[str]], None]] = None,
+    ) -> list[str]:
+        drafts = self.google.translate_batch(items, cancel_check=cancel_check)
+
+        batch_size = 12
+        results: list[str] = []
+        pairs = list(zip(items, drafts))
+
+        for i in range(0, len(pairs), batch_size):
+            if cancel_check and cancel_check():
+                raise TranslationCancelled("Tradução cancelada pelo usuário.")
+            chunk = pairs[i : i + batch_size]
+            reviewed = self._review_group(chunk)
+            results.extend(reviewed)
+            if batch_progress_cb:
+                batch_progress_cb(len(results), len(items))
+
+        if on_batch_translated:
+            on_batch_translated(items, results)
+        return results
+
+
 def build_translator(
     engine: str,
     source_lang: str = "auto",
@@ -1401,6 +1580,19 @@ def build_translator(
         )
     if engine == "google":
         return GoogleBatchTranslator(
+            source_lang=source_lang,
+            target_lang=target_lang,
+            glossary=glossary,
+            cache=cache,
+            editorial_ptbr=editorial_ptbr,
+        )
+    if engine == "hybrid":
+        if provider_profile is None:
+            from providers import load_profiles
+            profs = load_profiles()
+            provider_profile = profs[0] if profs else None
+        return HybridTranslator(
+            reviewer_profile=provider_profile,
             source_lang=source_lang,
             target_lang=target_lang,
             glossary=glossary,

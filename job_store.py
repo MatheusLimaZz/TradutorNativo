@@ -194,6 +194,28 @@ class JobStore:
             )
             self._conn.commit()
 
+    def get_latest_job(self, book_hash: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                SELECT job_id, book_hash, input_path, output_path, engine, model, src_lang, tgt_lang, total_chapters, status, updated_at
+                FROM jobs
+                WHERE book_hash = ?
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (book_hash,),
+            )
+            row = cur.fetchone()
+            if row:
+                cols = [
+                    "job_id", "book_hash", "input_path", "output_path",
+                    "engine", "model", "src_lang", "tgt_lang",
+                    "total_chapters", "status", "updated_at"
+                ]
+                return dict(zip(cols, row))
+            return None
+
     def get_chapters(self, job_id: str) -> list[dict[str, Any]]:
         with self._lock:
             cur = self._conn.execute(
@@ -220,6 +242,20 @@ class JobStore:
                 (job_id, chapter_idx),
             )
             cols = ["idx", "source_text", "cache_key"]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    def get_all_segments(self, job_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                SELECT chapter, idx, source_text, cache_key
+                FROM job_segments
+                WHERE job_id = ?
+                ORDER BY chapter ASC, idx ASC
+                """,
+                (job_id,),
+            )
+            cols = ["chapter", "idx", "source_text", "cache_key"]
             return [dict(zip(cols, row)) for row in cur.fetchall()]
 
     def close(self) -> None:
