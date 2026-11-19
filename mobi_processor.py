@@ -10,6 +10,7 @@ import zipfile
 from typing import Callable, Optional
 
 from epub_processor import translate_epub
+from job_store import JobStore
 from translator_engine import BaseTranslator, TranslationCancelled
 
 
@@ -108,6 +109,9 @@ def translate_mobi(
     output_format: str = "mobi",
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    job_store: Optional[JobStore] = None,
+    chapter_range: Optional[tuple[int, int]] = None,
+    chapter_done_cb: Optional[Callable[[int], None]] = None,
 ) -> str:
     """Translate a MOBI/AZW3 file by converting via EPUB and optionally back to MOBI/AZW3."""
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
@@ -147,6 +151,9 @@ def translate_mobi(
             bilingual=bilingual,
             progress_callback=_epub_progress,
             cancel_check=cancel_check,
+            job_store=job_store,
+            chapter_range=chapter_range,
+            chapter_done_cb=chapter_done_cb,
         )
 
         if cancel_check and cancel_check():

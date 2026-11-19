@@ -1,0 +1,140 @@
+"""Unit-based chapter runner supporting sequential processing, grouping, and callbacks."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, Optional
+
+from job_store import JobStore
+from translator_engine import BaseTranslator, TranslationCancelled
+
+
+@dataclass
+class Unit:
+    index: int
+    title: str
+    kind: str  # "chapter" | "page" | "toc"
+    texts: list[str]
+
+
+def run_units(
+    units: list[Unit],
+    translator: BaseTranslator,
+    job_store: Optional[JobStore] = None,
+    job_id: Optional[str] = None,
+    chapter_range: Optional[tuple[int, int]] = None,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    chapter_done_cb: Optional[Callable[[int], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> list[list[str]]:
+    """Process translation units in order, respecting preferred group size and chapter ranges."""
+    if not units:
+        return []
+
+    unit_results: list[Optional[list[str]]] = [None] * len(units)
+
+    # 1. Initialize chapters and segments in job_store if provided
+    if job_store and job_id:
+        for u in units:
+            cache_keys = [translator.cache_key_for(t) for t in u.texts]
+            job_store.init_unit(job_id, u.index, u.title, u.kind, u.texts, cache_keys)
+
+    # 2. Separate active units from skipped units based on chapter_range (1-based)
+    included_units: list[Unit] = []
+    start_r, end_r = chapter_range if chapter_range else (None, None)
+
+    for u in units:
+        if cancel_check and cancel_check():
+            raise TranslationCancelled("Tradução cancelada pelo usuário.")
+
+        one_based = u.index + 1
+        is_in_range = True
+        if start_r is not None and end_r is not None:
+            if u.kind in ("chapter", "page"):
+                is_in_range = (start_r <= one_based <= end_r)
+            elif u.kind == "toc":
+                is_in_range = True
+
+        if is_in_range:
+            included_units.append(u)
+        else:
+            # Skipped units retain their original source texts
+            unit_results[u.index] = list(u.texts)
+            if job_store and job_id:
+                job_store.set_chapter_status(job_id, u.index, "skipped", 0)
+
+    # 3. Form groups of consecutive units up to translator.preferred_group_size
+    preferred = getattr(translator, "preferred_group_size", 1)
+    if preferred <= 0:
+        preferred = 1
+
+    groups: list[list[Unit]] = []
+    current_group: list[Unit] = []
+    current_count = 0
+
+    for u in included_units:
+        count = len(u.texts)
+        if current_group and (current_count + count > preferred) and (current_count >= preferred):
+            groups.append(current_group)
+            current_group = []
+            current_count = 0
+        current_group.append(u)
+        current_count += count
+
+    if current_group:
+        groups.append(current_group)
+
+    # 4. Process groups in order
+    total_segments_all = sum(len(u.texts) for u in included_units)
+    done_segments_all = 0
+
+    for group in groups:
+        if cancel_check and cancel_check():
+            raise TranslationCancelled("Tradução cancelada pelo usuário.")
+
+        # Mark chapters as translating
+        if job_store and job_id:
+            for u in group:
+                job_store.set_chapter_status(job_id, u.index, "translating")
+
+        group_texts: list[str] = []
+        slice_map: list[tuple[Unit, int, int]] = []
+        for u in group:
+            st = len(group_texts)
+            group_texts.extend(u.texts)
+            en = len(group_texts)
+            slice_map.append((u, st, en))
+
+        def _sub_progress(done_in_group: int, total_in_group: int) -> None:
+            if progress_cb:
+                current_total_done = done_segments_all + done_in_group
+                progress_cb(
+                    current_total_done,
+                    max(1, total_segments_all),
+                    f"Traduzindo: {current_total_done}/{total_segments_all} blocos...",
+                )
+
+        translated = translator.translate_batch(
+            group_texts,
+            cancel_check=cancel_check,
+            progress_cb=_sub_progress if progress_cb else None,
+        )
+
+        for u, st, en in slice_map:
+            trans_slice = translated[st:en]
+            unit_results[u.index] = trans_slice
+            done_segments_all += len(trans_slice)
+            if job_store and job_id:
+                job_store.set_chapter_status(job_id, u.index, "done", len(trans_slice))
+            if chapter_done_cb:
+                chapter_done_cb(u.index)
+
+    # Fill any remaining None with empty or original
+    final_output: list[list[str]] = []
+    for idx, res in enumerate(unit_results):
+        if res is not None:
+            final_output.append(res)
+        else:
+            final_output.append(list(units[idx].texts))
+
+    return final_output

@@ -200,6 +200,7 @@ class BaseTranslator:
     """Shared batching, whitespace-preservation, and SQLite caching logic."""
 
     engine_name = "base"
+    preferred_group_size: int = 1
 
     def __init__(
         self,
@@ -647,6 +648,7 @@ class GoogleBatchTranslator(BaseTranslator):
     """Free Google Translate engine via dual endpoint (batchexecute RPC + GTX) with rate-control."""
 
     engine_name = "google"
+    preferred_group_size = 300
     BATCHEXECUTE_URLS = (
         "https://translate.google.com/_/TranslateWebserverUi/data/batchexecute",
         "https://translate.google.com.br/_/TranslateWebserverUi/data/batchexecute",

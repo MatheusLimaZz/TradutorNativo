@@ -10,6 +10,8 @@ from typing import Callable, Optional
 
 import pymupdf as fitz
 
+from chapter_runner import Unit, run_units
+from job_store import JobStore, compute_file_hash
 from translator_engine import BaseTranslator, TranslationCancelled
 
 
@@ -170,6 +172,9 @@ def translate_pdf(
     bilingual: bool = False,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    job_store: Optional[JobStore] = None,
+    chapter_range: Optional[tuple[int, int]] = None,
+    chapter_done_cb: Optional[Callable[[int], None]] = None,
 ) -> str:
     """Translate a PDF in-place by redacting original text and inserting auto-fitted HTML boxes."""
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
@@ -180,7 +185,7 @@ def translate_pdf(
         if progress_callback:
             progress_callback(0, 100, f"Analisando páginas ({total_pages} páginas)...")
 
-        all_texts: list[str] = []
+        units: list[Unit] = []
         page_records: list[dict] = []
 
         # Pass 1: extract all blocks, styles, and background colors across all pages
@@ -214,45 +219,63 @@ def translate_pdf(
                     }
                 )
 
-            start_idx = len(all_texts)
+            page_texts: list[str] = []
             if extracted_items:
                 pixmap = page.get_pixmap(dpi=72, alpha=False)
                 for item in extracted_items:
                     item["bg_rgb"] = _sample_bg_rgb(pixmap, item["rect"])
-                    all_texts.append(item["text"])
-            end_idx = len(all_texts)
+                    page_texts.append(item["text"])
 
+            units.append(
+                Unit(index=page_idx, title=f"Página {page_idx + 1}", kind="page", texts=page_texts)
+            )
             page_records.append(
                 {
                     "page_idx": page_idx,
                     "extracted_items": extracted_items,
                     "all_rects": all_rects,
-                    "start_idx": start_idx,
-                    "end_idx": end_idx,
                 }
             )
 
-        # Pass 2: translate all PDF blocks in one global parallel pass
-        total_blocks = max(1, len(all_texts))
-        if all_texts:
-            def _global_progress(done_blocks: int, total_items: int) -> None:
-                if progress_callback:
-                    progress_callback(
-                        done_blocks,
-                        total_items,
-                        f"Traduzindo PDF: {done_blocks}/{total_items} blocos ({total_pages} páginas)",
-                    )
-
-            all_translated = translator.translate_batch(
-                all_texts,
-                cancel_check=cancel_check,
-                progress_cb=_global_progress,
+        # Pass 2: translate pages in order via chapter_runner and track in job_store
+        job_id = None
+        if job_store:
+            book_hash = compute_file_hash(input_path)
+            job_id = job_store.create_or_resume_job(
+                book_hash=book_hash,
+                input_path=input_path,
+                output_path=output_path,
+                engine=translator.engine_name,
+                model=translator.model_id,
+                src_lang=translator.source_lang,
+                tgt_lang=translator.target_lang,
+                total_chapters=len(units),
             )
-        else:
-            all_translated = []
+
+        try:
+            translated_units = run_units(
+                units=units,
+                translator=translator,
+                job_store=job_store,
+                job_id=job_id,
+                chapter_range=chapter_range,
+                progress_cb=progress_callback,
+                chapter_done_cb=chapter_done_cb,
+                cancel_check=cancel_check,
+            )
+            if job_store and job_id:
+                job_store.set_job_status(job_id, "done")
+        except TranslationCancelled:
+            if job_store and job_id:
+                job_store.set_job_status(job_id, "cancelled")
+            raise
+        except Exception:
+            if job_store and job_id:
+                job_store.set_job_status(job_id, "failed")
+            raise
 
         if progress_callback:
-            progress_callback(total_blocks, total_blocks, "Reescrevendo páginas do PDF...")
+            progress_callback(100, 100, "Reescrevendo páginas do PDF...")
 
         # Pass 3: redact original text glyphs and insert auto-fitted HTML boxes
         img_flag = getattr(fitz, "PDF_REDACT_IMAGE_NONE", 0)
@@ -265,7 +288,7 @@ def translate_pdf(
 
             page = doc[rec["page_idx"]]
             all_rects = rec["all_rects"]
-            translated_slice = all_translated[rec["start_idx"] : rec["end_idx"]]
+            translated_slice = translated_units[rec["page_idx"]]
 
             for item in extracted_items:
                 page.add_redact_annot(item["rect"], fill=item["bg_rgb"])

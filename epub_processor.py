@@ -13,6 +13,8 @@ from typing import Callable, Optional
 
 from bs4 import BeautifulSoup, NavigableString, Tag
 
+from chapter_runner import Unit, run_units
+from job_store import JobStore, compute_file_hash
 from translator_engine import BaseTranslator, TranslationCancelled, _log_event
 
 SKIP_PARENTS = {"script", "style", "code", "pre", "svg", "math", "noscript"}
@@ -371,6 +373,9 @@ def translate_epub(
     bilingual: bool = False,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    job_store: Optional[JobStore] = None,
+    chapter_range: Optional[tuple[int, int]] = None,
+    chapter_done_cb: Optional[Callable[[int], None]] = None,
 ) -> str:
     """Translate an EPUB file while preserving structure, styles, images, and TOC."""
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
@@ -416,11 +421,11 @@ def translate_epub(
             progress_callback(0, 100, f"Analisando estrutura ({len(content_files)} capítulos)...")
 
         lang_code = _target_lang_bcp47(translator.target_lang)
-        all_texts: list[str] = []
+        units: list[Unit] = []
         chapter_records: list[dict] = []
         ncx_records: list[dict] = []
 
-        # 1. Parse all HTML/XHTML chapters upfront into a single global queue
+        # 1. Parse all HTML/XHTML chapters upfront into units
         for chapter_idx, fpath in enumerate(content_files):
             if cancel_check and cancel_check():
                 raise TranslationCancelled("Tradução cancelada pelo usuário.")
@@ -436,21 +441,23 @@ def translate_epub(
 
             active_blocks: list[Tag] = []
             tag_maps: list[dict[int, tuple[str, dict]]] = []
-            start_idx = len(all_texts)
+            chapter_texts: list[str] = []
 
             for blk in blocks:
                 serialized, tmap = protect_inline_tags(blk)
                 if serialized.strip() and _has_alpha(serialized):
                     active_blocks.append(blk)
                     tag_maps.append(tmap)
-                    all_texts.append(serialized)
+                    chapter_texts.append(serialized)
 
-            end_idx = len(all_texts)
             title_node = soup.find(["h1", "h2", "h3"])
             title_text = title_node.get_text(" ", strip=True) if title_node else ""
             if not title_text:
                 title_text = os.path.splitext(os.path.basename(fpath))[0]
 
+            units.append(
+                Unit(index=chapter_idx, title=title_text, kind="chapter", texts=chapter_texts)
+            )
             chapter_records.append(
                 {
                     "fpath": fpath,
@@ -458,14 +465,13 @@ def translate_epub(
                     "xml_mode": xml_mode,
                     "active_blocks": active_blocks,
                     "tag_maps": tag_maps,
-                    "start_idx": start_idx,
-                    "end_idx": end_idx,
                     "chapter_index": chapter_idx,
                     "title": title_text,
                 }
             )
 
-        # 2. Parse NCX Table of Contents labels into the same global queue
+        # 2. Parse NCX Table of Contents labels into a TOC unit
+        ncx_texts: list[str] = []
         for fpath in ncx_files:
             if cancel_check and cancel_check():
                 raise TranslationCancelled("Tradução cancelada pelo usuário.")
@@ -475,7 +481,6 @@ def translate_epub(
 
             soup = BeautifulSoup(raw_bytes.decode("utf-8", errors="replace"), "xml")
             text_nodes: list[Tag] = []
-            start_idx = len(all_texts)
 
             for nav_label in soup.find_all("navLabel"):
                 txt_tag = nav_label.find("text")
@@ -483,45 +488,66 @@ def translate_epub(
                     val = txt_tag.get_text()
                     if val and _has_alpha(val):
                         text_nodes.append(txt_tag)
-                        all_texts.append(val)
+                        ncx_texts.append(val)
 
-            end_idx = len(all_texts)
             ncx_records.append(
                 {
                     "fpath": fpath,
                     "soup": soup,
                     "text_nodes": text_nodes,
-                    "start_idx": start_idx,
-                    "end_idx": end_idx,
                 }
             )
 
-        # 3. Translate entire book in one global deduplicated parallel pass
-        total_blocks = max(1, len(all_texts))
-        if all_texts:
-            def _global_progress(done_blocks: int, total_items: int) -> None:
-                if progress_callback:
-                    progress_callback(
-                        done_blocks,
-                        total_items,
-                        f"Traduzindo blocos: {done_blocks}/{total_items} ({len(content_files)} capítulos)",
-                    )
-
-            all_translated = translator.translate_batch(
-                all_texts,
-                cancel_check=cancel_check,
-                progress_cb=_global_progress,
+        toc_unit_idx = len(chapter_records)
+        if ncx_texts:
+            units.append(
+                Unit(index=toc_unit_idx, title="Índice / TOC", kind="toc", texts=ncx_texts)
             )
-        else:
-            all_translated = []
+
+        # 3. Translate units in order via chapter_runner and track in job_store
+        job_id = None
+        if job_store:
+            book_hash = compute_file_hash(input_path)
+            job_id = job_store.create_or_resume_job(
+                book_hash=book_hash,
+                input_path=input_path,
+                output_path=output_path,
+                engine=translator.engine_name,
+                model=translator.model_id,
+                src_lang=translator.source_lang,
+                tgt_lang=translator.target_lang,
+                total_chapters=len(units),
+            )
+
+        try:
+            translated_units = run_units(
+                units=units,
+                translator=translator,
+                job_store=job_store,
+                job_id=job_id,
+                chapter_range=chapter_range,
+                progress_cb=progress_callback,
+                chapter_done_cb=chapter_done_cb,
+                cancel_check=cancel_check,
+            )
+            if job_store and job_id:
+                job_store.set_job_status(job_id, "done")
+        except TranslationCancelled:
+            if job_store and job_id:
+                job_store.set_job_status(job_id, "cancelled")
+            raise
+        except Exception:
+            if job_store and job_id:
+                job_store.set_job_status(job_id, "failed")
+            raise
 
         if progress_callback:
-            progress_callback(total_blocks, total_blocks, "Aplicando traduções e salvando capítulos...")
+            progress_callback(100, 100, "Aplicando traduções e salvando capítulos...")
 
         # 4. Write translated chapters back preserving structure & inline tags
         for rec in chapter_records:
             soup = rec["soup"]
-            translated_slice = all_translated[rec["start_idx"] : rec["end_idx"]]
+            translated_slice = translated_units[rec["chapter_index"]]
             for blk, tmap, trans_txt in zip(rec["active_blocks"], rec["tag_maps"], translated_slice):
                 if bilingual:
                     if (blk.name or "").lower() in {"li", "td", "th", "dt", "dd", "caption"}:
@@ -556,12 +582,17 @@ def translate_epub(
                 f.write(_serialize_markup(soup, rec["xml_mode"]))
 
         # 5. Write translated NCX TOC labels
-        for rec in ncx_records:
-            translated_labels = all_translated[rec["start_idx"] : rec["end_idx"]]
-            for txt_tag, trans_val in zip(rec["text_nodes"], translated_labels):
-                txt_tag.string = trans_val
-            with open(rec["fpath"], "wb") as f:
-                f.write(str(rec["soup"]).encode("utf-8"))
+        if ncx_texts and len(translated_units) > toc_unit_idx:
+            translated_labels = translated_units[toc_unit_idx]
+            lbl_pos = 0
+            for rec in ncx_records:
+                count = len(rec["text_nodes"])
+                sub_labels = translated_labels[lbl_pos : lbl_pos + count]
+                lbl_pos += count
+                for txt_tag, trans_val in zip(rec["text_nodes"], sub_labels):
+                    txt_tag.string = trans_val
+                with open(rec["fpath"], "wb") as f:
+                    f.write(str(rec["soup"]).encode("utf-8"))
 
         # 6. Update OPF language metadata
         for fpath in opf_files:
@@ -576,7 +607,8 @@ def translate_epub(
 
         # 7. Repackage valid EPUB (mimetype stored uncompressed first)
         if progress_callback:
-            progress_callback(total_blocks, total_blocks, "Empacotando arquivo EPUB final...")
+            total_segments = max(1, sum(len(u.texts) for u in units))
+            progress_callback(total_segments, total_segments, "Empacotando arquivo EPUB final...")
 
         mimetype_path = os.path.join(temp_dir, "mimetype")
         with zipfile.ZipFile(output_path, "w") as zout:

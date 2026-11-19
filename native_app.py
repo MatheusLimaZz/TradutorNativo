@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from job_store import JobStore
 from mobi_processor import find_ebook_convert
 from pipeline import SUPPORTED_EXTENSIONS, translate_book
 from translator_engine import (
@@ -329,6 +330,7 @@ class OllamaPullWorker(QObject):
 
 class TranslationWorker(QThread):
     progress_changed = Signal(int, int, str)
+    chapter_done = Signal(int)
     log_added = Signal(str)
     finished_ok = Signal(str)
     cancelled = Signal()
@@ -346,6 +348,7 @@ class TranslationWorker(QThread):
         self.output_path = output_path
         self.settings = settings
         self.cache = cache
+        self.job_store = JobStore(self.cache.db_path)
         self.cancel_event = threading.Event()
         self._last_log_msg = ""
 
@@ -386,6 +389,9 @@ class TranslationWorker(QThread):
                 mobi_output_format=self.settings["mobi_output_format"],
                 progress_callback=_on_progress,
                 cancel_check=self.cancel_event.is_set,
+                job_store=self.job_store,
+                chapter_range=self.settings.get("chapter_range"),
+                chapter_done_cb=self.chapter_done.emit,
             )
 
             self._emit_log(f"Concluído! Arquivo salvo em: {final_path}")

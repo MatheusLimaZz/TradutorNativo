@@ -6,6 +6,7 @@ import os
 from typing import Callable, Optional
 
 from epub_processor import translate_epub
+from job_store import JobStore
 from mobi_processor import translate_mobi
 from pdf_processor import translate_pdf
 from translator_engine import BaseTranslator
@@ -21,6 +22,9 @@ def translate_book(
     mobi_output_format: str = "mobi",
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    job_store: Optional[JobStore] = None,
+    chapter_range: Optional[tuple[int, int]] = None,
+    chapter_done_cb: Optional[Callable[[int], None]] = None,
 ) -> str:
     """Route translation to the appropriate structure-preserving processor."""
     ext = os.path.splitext(input_path)[1].lower()
@@ -37,6 +41,9 @@ def translate_book(
             bilingual=bilingual,
             progress_callback=progress_callback,
             cancel_check=cancel_check,
+            job_store=job_store,
+            chapter_range=chapter_range,
+            chapter_done_cb=chapter_done_cb,
         )
 
     if ext == ".pdf":
@@ -47,6 +54,9 @@ def translate_book(
             bilingual=bilingual,
             progress_callback=progress_callback,
             cancel_check=cancel_check,
+            job_store=job_store,
+            chapter_range=chapter_range,
+            chapter_done_cb=chapter_done_cb,
         )
 
     return translate_mobi(
@@ -57,4 +67,7 @@ def translate_book(
         output_format=mobi_output_format,
         progress_callback=progress_callback,
         cancel_check=cancel_check,
+        job_store=job_store,
+        chapter_range=chapter_range,
+        chapter_done_cb=chapter_done_cb,
     )

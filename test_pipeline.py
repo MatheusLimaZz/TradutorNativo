@@ -16,6 +16,7 @@ from bs4 import BeautifulSoup
 import native_app
 from epub_processor import protect_inline_tags, restore_inline_tags, translate_epub
 from glossary import Glossary, GlossaryEntry
+from job_store import JobStore
 from mobi_processor import find_ebook_convert, translate_mobi
 from pdf_processor import translate_pdf
 from pipeline import translate_book
@@ -425,6 +426,165 @@ class BookTranslatorTests(unittest.TestCase):
         self.assertIn("Pill", prompt)
         self.assertNotIn("Daoist", prompt)
         self.assertNotIn("Cauldron", prompt)
+
+    def test_job_store_and_chapter_callbacks(self) -> None:
+        """EPUB with 3 chapters: callbacks called in order and job_chapters marked done."""
+        in_epub = os.path.join(self.tmpdir, "job_test.epub")
+        out_epub = os.path.join(self.tmpdir, "job_test_out.epub")
+
+        container_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+            '</container>'
+        )
+        opf_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="BookId">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Job Test</dc:title></metadata>'
+            '<manifest>'
+            '<item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="c3" href="c3.xhtml" media-type="application/xhtml+xml"/>'
+            '</manifest>'
+            '<spine><itemref idref="c1"/><itemref idref="c2"/><itemref idref="c3"/></spine>'
+            '</package>'
+        )
+        c1 = '<html><body><h1>Chapter One</h1><p>Text in chapter 1.</p></body></html>'
+        c2 = '<html><body><h1>Chapter Two</h1><p>Text in chapter 2.</p></body></html>'
+        c3 = '<html><body><h1>Chapter Three</h1><p>Text in chapter 3.</p></body></html>'
+
+        with zipfile.ZipFile(in_epub, "w") as zf:
+            zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+            zf.writestr("META-INF/container.xml", container_xml, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/content.opf", opf_xml, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/c1.xhtml", c1, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/c2.xhtml", c2, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/c3.xhtml", c3, compress_type=zipfile.ZIP_DEFLATED)
+
+        done_order: list[int] = []
+        job_store = JobStore(os.path.join(self.tmpdir, "job_test.db"))
+
+        translate_epub(
+            in_epub,
+            out_epub,
+            self.translator,
+            job_store=job_store,
+            chapter_done_cb=done_order.append,
+        )
+
+        self.assertEqual(done_order, [0, 1, 2])
+        from job_store import compute_file_hash
+        bhash = compute_file_hash(in_epub)
+        job_id = job_store.make_job_id(bhash, self.translator.engine_name, self.translator.model_id, self.translator.source_lang, self.translator.target_lang)
+        chapters = job_store.get_chapters(job_id)
+        self.assertEqual(len(chapters), 3)
+        for ch in chapters:
+            self.assertEqual(ch["status"], "done")
+            self.assertGreater(ch["total_segments"], 0)
+        job_store.close()
+
+    def test_job_cancellation_and_resumption(self) -> None:
+        """Cancellation leaves finished chapters done, resuming uses cache."""
+        in_epub = os.path.join(self.tmpdir, "cancel_test.epub")
+        out_epub = os.path.join(self.tmpdir, "cancel_test_out.epub")
+
+        container_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+            '</container>'
+        )
+        opf_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="BookId">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Cancel Test</dc:title></metadata>'
+            '<manifest>'
+            '<item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/>'
+            '</manifest>'
+            '<spine><itemref idref="c1"/><itemref idref="c2"/></spine>'
+            '</package>'
+        )
+        c1 = '<html><body><h1>Chapter 1</h1><p>Segment in one.</p></body></html>'
+        c2 = '<html><body><h1>Chapter 2</h1><p>Segment in two.</p></body></html>'
+
+        with zipfile.ZipFile(in_epub, "w") as zf:
+            zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+            zf.writestr("META-INF/container.xml", container_xml, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/content.opf", opf_xml, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/c1.xhtml", c1, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/c2.xhtml", c2, compress_type=zipfile.ZIP_DEFLATED)
+
+        cancelled_flag = [False]
+        def cancel_check():
+            return cancelled_flag[0]
+
+        def on_ch_done(idx):
+            if idx == 0:
+                cancelled_flag[0] = True
+
+        from translator_engine import TranslationCancelled
+        job_store = JobStore(os.path.join(self.tmpdir, "cancel_job.db"))
+
+        with self.assertRaises(TranslationCancelled):
+            translate_epub(
+                in_epub,
+                out_epub,
+                self.translator,
+                job_store=job_store,
+                chapter_done_cb=on_ch_done,
+                cancel_check=cancel_check,
+            )
+
+        from job_store import compute_file_hash
+        bhash = compute_file_hash(in_epub)
+        job_id = job_store.make_job_id(bhash, self.translator.engine_name, self.translator.model_id, self.translator.source_lang, self.translator.target_lang)
+        chaps = job_store.get_chapters(job_id)
+        self.assertEqual(chaps[0]["status"], "done")
+        self.assertIn(chaps[1]["status"], ("queued", "translating"))
+
+        # Second run: chapter 1 is already in cache!
+        uncached_calls: list[list[str]] = []
+        class CountingTranslator(MockTranslator):
+            def _translate_uncached(self, items, **kwargs):
+                uncached_calls.append(items)
+                return super()._translate_uncached(items, **kwargs)
+
+        tr2 = CountingTranslator(cache=self.cache)
+        translate_epub(in_epub, out_epub, tr2, job_store=job_store)
+        chaps_after = job_store.get_chapters(job_id)
+        self.assertEqual(chaps_after[0]["status"], "done")
+        self.assertEqual(chaps_after[1]["status"], "done")
+        # Only chapter 2 segments were uncached
+        all_uncached_texts = [txt for call in uncached_calls for txt in call]
+        self.assertTrue(all("Segment in one" not in t for t in all_uncached_texts))
+        job_store.close()
+
+    def test_chapter_runner_grouping(self) -> None:
+        """Consecutive units are grouped up to preferred_group_size."""
+        from chapter_runner import Unit, run_units
+
+        # 10 units with 10 texts each (100 total)
+        units = [
+            Unit(index=i, title=f"Chapter {i+1}", kind="chapter", texts=[f"Paragraph {i}.{j}" for j in range(10)])
+            for i in range(10)
+        ]
+
+        batch_sizes: list[int] = []
+        class BatchSizingTranslator(MockTranslator):
+            preferred_group_size = 35  # should group 4 units (40 texts), then 4 (40 texts), then 2 (20 texts)
+            def translate_batch(self, texts, **kwargs):
+                batch_sizes.append(len(texts))
+                return super().translate_batch(texts, **kwargs)
+
+        tr = BatchSizingTranslator(cache=self.cache)
+        results = run_units(units, tr)
+        self.assertEqual(len(results), 10)
+        self.assertEqual(sum(batch_sizes), 100)
+        self.assertTrue(all(sz >= 20 for sz in batch_sizes))
+        # Group size was 35, so first batch had 40 items (4 units), second had 40 (4 units), third had 20 (2 units)
+        self.assertEqual(batch_sizes, [40, 40, 20])
 
 
 if __name__ == "__main__":
