@@ -7,12 +7,13 @@ import os
 import re
 import shutil
 import tempfile
+import urllib.parse
 import zipfile
 from typing import Callable, Optional
 
 from bs4 import BeautifulSoup, NavigableString, Tag
 
-from translator_engine import BaseTranslator, TranslationCancelled
+from translator_engine import BaseTranslator, TranslationCancelled, _log_event
 
 SKIP_PARENTS = {"script", "style", "code", "pre", "svg", "math", "noscript"}
 BLOCK_TAGS = {
@@ -303,6 +304,66 @@ def _insert_bilingual_original(element: Tag, soup: BeautifulSoup) -> None:
         element.insert_before(orig_div)
 
 
+def _read_spine_order(temp_dir: str) -> list[str]:
+    """Read the OPF spine to determine the true reading order of chapters."""
+    try:
+        container_path = os.path.join(temp_dir, "META-INF", "container.xml")
+        opf_rel_path = None
+        if os.path.exists(container_path):
+            with open(container_path, "rb") as f:
+                csoup = BeautifulSoup(f.read(), "xml")
+            rootfile = csoup.find("rootfile")
+            if rootfile and rootfile.get("full-path"):
+                opf_rel_path = rootfile["full-path"].strip().replace("\\", "/")
+
+        opf_path = None
+        if opf_rel_path:
+            cand = os.path.normpath(os.path.join(temp_dir, opf_rel_path))
+            if os.path.exists(cand):
+                opf_path = cand
+
+        if not opf_path:
+            for root, _dirs, files in os.walk(temp_dir):
+                for f in files:
+                    if f.lower().endswith(".opf"):
+                        opf_path = os.path.join(root, f)
+                        break
+                if opf_path:
+                    break
+
+        if not opf_path or not os.path.exists(opf_path):
+            return []
+
+        opf_dir = os.path.dirname(opf_path)
+        with open(opf_path, "rb") as f:
+            opf_soup = BeautifulSoup(f.read(), "xml")
+
+        manifest: dict[str, str] = {}
+        for item in opf_soup.find_all("item"):
+            item_id = item.get("id")
+            href = item.get("href")
+            if item_id and href:
+                manifest[item_id] = urllib.parse.unquote(href)
+
+        spine = opf_soup.find("spine")
+        if not spine:
+            return []
+
+        ordered: list[str] = []
+        for itemref in spine.find_all("itemref"):
+            idref = itemref.get("idref")
+            if idref in manifest:
+                href = manifest[idref]
+                target_path = os.path.normpath(os.path.join(opf_dir, href))
+                if os.path.exists(target_path) and target_path not in ordered:
+                    ordered.append(target_path)
+
+        return ordered
+    except Exception as exc:
+        _log_event(f"[epub] Erro ao ler spine do OPF: {exc}")
+        return []
+
+
 def translate_epub(
     input_path: str,
     output_path: str,
@@ -334,7 +395,21 @@ def translate_epub(
                 elif low.endswith(".opf"):
                     opf_files.append(fpath)
 
-        content_files.sort()
+        spine_order = _read_spine_order(temp_dir)
+        if spine_order:
+            ordered_files: list[str] = []
+            seen = set()
+            for sf in spine_order:
+                if sf in content_files and sf not in seen:
+                    ordered_files.append(sf)
+                    seen.add(sf)
+            for cf in sorted(content_files):
+                if cf not in seen:
+                    ordered_files.append(cf)
+                    seen.add(cf)
+            content_files = ordered_files
+        else:
+            content_files.sort()
         ncx_files.sort()
 
         if progress_callback:
@@ -346,7 +421,7 @@ def translate_epub(
         ncx_records: list[dict] = []
 
         # 1. Parse all HTML/XHTML chapters upfront into a single global queue
-        for fpath in content_files:
+        for chapter_idx, fpath in enumerate(content_files):
             if cancel_check and cancel_check():
                 raise TranslationCancelled("Tradução cancelada pelo usuário.")
 
@@ -371,6 +446,11 @@ def translate_epub(
                     all_texts.append(serialized)
 
             end_idx = len(all_texts)
+            title_node = soup.find(["h1", "h2", "h3"])
+            title_text = title_node.get_text(" ", strip=True) if title_node else ""
+            if not title_text:
+                title_text = os.path.splitext(os.path.basename(fpath))[0]
+
             chapter_records.append(
                 {
                     "fpath": fpath,
@@ -380,6 +460,8 @@ def translate_epub(
                     "tag_maps": tag_maps,
                     "start_idx": start_idx,
                     "end_idx": end_idx,
+                    "chapter_index": chapter_idx,
+                    "title": title_text,
                 }
             )
 

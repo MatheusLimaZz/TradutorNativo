@@ -320,6 +320,52 @@ class BookTranslatorTests(unittest.TestCase):
             self.assertTrue(os.path.exists(result))
             self.assertGreater(os.path.getsize(result), 500)
 
+    def test_epub_spine_order(self) -> None:
+        """Verify that EPUB chapters are translated in OPF spine order rather than alphabetical."""
+        in_epub = os.path.join(self.tmpdir, "spine_test.epub")
+        out_epub = os.path.join(self.tmpdir, "spine_test_out.epub")
+
+        # Create EPUB where spine puts chap2 before chap1
+        container_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+            '</container>'
+        )
+        opf_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="BookId">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Spine Test</dc:title></metadata>'
+            '<manifest>'
+            '<item id="ch1" href="chap1.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="ch2" href="chap2.xhtml" media-type="application/xhtml+xml"/>'
+            '</manifest>'
+            '<spine><itemref idref="ch2"/><itemref idref="ch1"/></spine>'
+            '</package>'
+        )
+        ch1 = '<html><body><h1>First Alphabetical But Second In Spine</h1></body></html>'
+        ch2 = '<html><body><h1>Second Alphabetical But First In Spine</h1></body></html>'
+
+        with zipfile.ZipFile(in_epub, "w") as zf:
+            zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+            zf.writestr("META-INF/container.xml", container_xml, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/content.opf", opf_xml, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/chap1.xhtml", ch1, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/chap2.xhtml", ch2, compress_type=zipfile.ZIP_DEFLATED)
+
+        order_seen: list[str] = []
+        class OrderRecordingTranslator(MockTranslator):
+            def translate_batch(self, texts, cancel_check=None, progress_cb=None):
+                order_seen.extend(texts)
+                return super().translate_batch(texts, cancel_check=cancel_check, progress_cb=progress_cb)
+
+        rec_translator = OrderRecordingTranslator(cache=self.cache)
+        translate_epub(in_epub, out_epub, rec_translator)
+
+        idx_ch2 = next(i for i, t in enumerate(order_seen) if "Second Alphabetical But First In Spine" in t)
+        idx_ch1 = next(i for i, t in enumerate(order_seen) if "First Alphabetical But Second In Spine" in t)
+        self.assertLess(idx_ch2, idx_ch1, "Chapter 2 should be processed before Chapter 1 according to spine")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
