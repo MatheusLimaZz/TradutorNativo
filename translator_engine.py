@@ -420,6 +420,42 @@ class BaseTranslator:
         return final_list
 
 
+class CacheOnlyTranslator(BaseTranslator):
+    """Offline cache-only translator that returns original text on cache miss without any network calls."""
+
+    def __init__(
+        self,
+        base_translator: BaseTranslator,
+        cache: Optional[TranslationCache] = None,
+    ) -> None:
+        super().__init__(
+            source_lang=base_translator.source_lang,
+            target_lang=base_translator.target_lang,
+            glossary=base_translator.glossary_obj,
+            cache=cache or base_translator.cache,
+            editorial_ptbr=base_translator.editorial_ptbr,
+        )
+        self.base_translator = base_translator
+        self.engine_name = base_translator.engine_name
+        self.preferred_group_size = base_translator.preferred_group_size
+
+    @property
+    def model_id(self) -> str:
+        return self.base_translator.model_id
+
+    def _translate_uncached(
+        self,
+        items: list[str],
+        cancel_check: Optional[Callable[[], bool]] = None,
+        batch_progress_cb: Optional[Callable[[int, int], None]] = None,
+        on_batch_translated: Optional[Callable[[list[str], list[str]], None]] = None,
+    ) -> list[str]:
+        # On cache miss, return original item as-is without network access
+        if batch_progress_cb:
+            batch_progress_cb(len(items), len(items))
+        return list(items)
+
+
 class OllamaTranslator(BaseTranslator):
     """Translator backed by local Ollama REST API."""
 
@@ -732,6 +768,7 @@ class OpenAICompatibleTranslator(BaseTranslator):
         cache: Optional[TranslationCache] = None,
         use_context: bool = True,
         editorial_ptbr: bool = False,
+        compact_format: bool = False,
     ) -> None:
         super().__init__(
             source_lang=source_lang,
@@ -750,6 +787,7 @@ class OpenAICompatibleTranslator(BaseTranslator):
         self.timeout = int(timeout)
         self._cache_namespace = cache_namespace or "openai"
         self.use_context = bool(use_context)
+        self.compact_format = bool(compact_format)
 
     @property
     def engine_name(self) -> str:
@@ -897,7 +935,117 @@ class OpenAICompatibleTranslator(BaseTranslator):
                 time.sleep(1.0 * (attempt + 1))
         return text
 
+    def _translate_group_compact(self, group: list[str]) -> list[str]:
+        context_block = ""
+        if getattr(self, "use_context", True) and hasattr(self, "_current_core_to_first_idx"):
+            first_idx = getattr(self, "_current_core_to_first_idx", {}).get(group[0])
+            if first_idx is not None and first_idx > 0:
+                start = max(0, first_idx - 2)
+                ctx_lines = []
+                for k in range(start, first_idx):
+                    p_src = getattr(self, "_current_ordered_texts", [])[k].strip()
+                    p_dst = getattr(self, "_current_results", [])[k]
+                    p_dst_str = p_dst.strip() if p_dst else "(ainda não traduzido)"
+                    ctx_lines.append(f"- Original: {p_src}\n  Tradução: {p_dst_str}")
+                if ctx_lines:
+                    context_block = (
+                        "[Contexto anterior imediato - NÃO traduzir, apenas referência de continuidade:]\n"
+                        + "\n".join(ctx_lines)
+                        + "\n\n[Segmentos a traduzir agora:]\n"
+                    )
+
+        prompt_lines = [f"[[{i}]] {txt}" for i, txt in enumerate(group)]
+        user_prompt = f"{context_block}" + "\n".join(prompt_lines)
+        base_system = self._build_system_prompt(single=False, batch_texts=group)
+        system_prompt = (
+            f"{base_system}\n"
+            f"Output strictly one line per segment using compact marker format: [[N]] translated text\n"
+            f"Where N is from 0 to {len(group) - 1}. Keep ordering and do not skip or combine any markers."
+        )
+
+        parsed: dict[int, str] = {}
+        try:
+            raw = self._call_chat(system_prompt, user_prompt)
+            clean = _strip_code_fences(raw)
+            matches = list(re.finditer(r"\[\[(\d+)\]\][ \t]*([^\n\r]*)", clean))
+            for m in matches:
+                idx = int(m.group(1))
+                val = m.group(2).strip()
+                if 0 <= idx < len(group) and idx not in parsed:
+                    parsed[idx] = val
+        except Exception as exc:
+            _log_event(f"[{self.engine_name}] Erro no formato compacto: {exc}")
+            parsed = {}
+
+        is_valid = len(parsed) == len(group) and all(i in parsed and parsed[i] for i in range(len(group)))
+        if is_valid:
+            return [parsed[i] for i in range(len(group))]
+
+        if len(group) > 1:
+            mid = len(group) // 2
+            left = self._translate_group_compact(group[:mid])
+            right = self._translate_group_compact(group[mid:])
+            return left + right
+        else:
+            return [self._translate_single(group[0])]
+
+    def _call_chat_stream(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        on_segment: Optional[Callable[[int, str], None]] = None,
+    ) -> str:
+        url = f"{self.base_url}/chat/completions"
+        payload = {
+            "model": self.model,
+            "temperature": self.temperature,
+            "stream": True,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        resp = requests.post(url, headers=self._headers(), json=payload, stream=True, timeout=self.timeout)
+        resp.raise_for_status()
+
+        accumulated = ""
+        last_emitted_idx = -1
+        for line in resp.iter_lines():
+            if not line:
+                continue
+            decoded = line.decode("utf-8", errors="replace")
+            if decoded.startswith("data: "):
+                data_str = decoded[6:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    chunk_json = json.loads(data_str)
+                    delta = chunk_json.get("choices", [{}])[0].get("delta", {}).get("content", "")
+                    if delta:
+                        accumulated += delta
+                        if on_segment:
+                            marker_matches = list(re.finditer(r"\[\[(\d+)\]\][ \t]*([^\n\r]*)", accumulated))
+                            if len(marker_matches) > 1:
+                                for mi in range(len(marker_matches) - 1):
+                                    seg_idx = int(marker_matches[mi].group(1))
+                                    if seg_idx > last_emitted_idx:
+                                        on_segment(seg_idx, marker_matches[mi].group(2).strip())
+                                        last_emitted_idx = seg_idx
+                except Exception:
+                    pass
+        if on_segment:
+            final_matches = list(re.finditer(r"\[\[(\d+)\]\][ \t]*([^\n\r]*)", accumulated))
+            if final_matches:
+                last_m = final_matches[-1]
+                last_idx = int(last_m.group(1))
+                if last_idx > last_emitted_idx:
+                    on_segment(last_idx, last_m.group(2).strip())
+        return accumulated
+
     def _translate_group(self, group: list[str]) -> list[str]:
+        if getattr(self, "compact_format", False) and not any("[[" in txt for txt in group):
+            return self._translate_group_compact(group)
+
         context_block = ""
         if getattr(self, "use_context", True) and hasattr(self, "_current_core_to_first_idx"):
             first_idx = getattr(self, "_current_core_to_first_idx", {}).get(group[0])
@@ -1528,6 +1676,7 @@ def build_translator(
 ) -> BaseTranslator:
     """Factory to instantiate the requested translator engine."""
     if provider_profile is not None:
+        compact_fmt = getattr(provider_profile, "compact_format", False)
         return OpenAICompatibleTranslator(
             base_url=provider_profile.base_url,
             api_key=provider_profile.get_api_key(),
@@ -1543,6 +1692,7 @@ def build_translator(
             glossary=glossary,
             cache=cache,
             editorial_ptbr=editorial_ptbr,
+            compact_format=compact_fmt,
         )
     if engine in ("openai_compat", "openai"):
         return OpenAICompatibleTranslator(

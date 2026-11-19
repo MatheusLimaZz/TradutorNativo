@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import os
 import shutil
@@ -11,7 +12,7 @@ import threading
 import time
 from typing import Any, Optional
 
-from PySide6.QtCore import QObject, Qt, QThread, Signal
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -40,8 +41,11 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
+    QTextBrowser,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -51,7 +55,7 @@ from book_analyzer import analyze_book, classify_terms_with_llm
 from glossary import Glossary, GlossaryEntry, load_book_glossary, save_book_glossary
 from job_store import JobStore, compute_file_hash
 from mobi_processor import find_ebook_convert
-from pipeline import SUPPORTED_EXTENSIONS, list_book_units, translate_book
+from pipeline import SUPPORTED_EXTENSIONS, export_partial, list_book_units, translate_book
 from providers import (
     ProviderProfile,
     get_profile_by_id,
@@ -62,6 +66,7 @@ from providers import (
 from qa import check_segment, run_qa_batch
 from translator_engine import (
     BaseTranslator,
+    CacheOnlyTranslator,
     GoogleBatchTranslator,
     HybridTranslator,
     LMStudioTranslator,
@@ -1140,6 +1145,20 @@ class MainWindow(QMainWindow):
         self._qa_current_job_id: Optional[str] = None
         self._active_glossary: Optional[Glossary] = None
 
+        # UI decoupling buffer (T3.5)
+        self._log_queue: deque[str] = deque()
+        self._progress_queue: deque[tuple[int, int, str]] = deque()
+        self.ui_update_timer = QTimer(self)
+        self.ui_update_timer.setInterval(100)
+        self.ui_update_timer.timeout.connect(self._drain_ui_queues)
+        self.ui_update_timer.start()
+
+        # Reader state (T3.2, T3.3)
+        self._current_reader_job_id: Optional[str] = None
+        self._current_reader_chapter: int = 1
+        self._current_reader_segments: list[dict] = []
+        self._loading_reader: bool = False
+
         self._build_ui()
         self._load_saved_settings()
         self._on_engine_changed()
@@ -1457,12 +1476,19 @@ class MainWindow(QMainWindow):
         self.btn_save_as.hide()
         self.btn_save_as.clicked.connect(self._save_copy_as)
 
+        self.btn_export_partial = QPushButton("Gerar Arquivo Parcial Agora")
+        self.btn_export_partial.setObjectName("btnInfo")
+        self.btn_export_partial.setToolTip("Exportar os capítulos já traduzidos sem interromper o processo")
+        self.btn_export_partial.hide()
+        self.btn_export_partial.clicked.connect(self._export_partial_now)
+
         self.btn_retranslate_qa = QPushButton("Retraduzir Problemáticos (QA)")
         self.btn_retranslate_qa.setObjectName("btnWarning")
         self.btn_retranslate_qa.hide()
         self.btn_retranslate_qa.clicked.connect(self._retranslate_qa)
 
         prog_btns.addWidget(self.btn_cancel)
+        prog_btns.addWidget(self.btn_export_partial)
         prog_btns.addWidget(self.btn_show_file)
         prog_btns.addWidget(self.btn_save_as)
         prog_btns.addWidget(self.btn_retranslate_qa)
@@ -1472,7 +1498,310 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(prog_group)
 
         scroll.setWidget(container)
-        self.setCentralWidget(scroll)
+
+        self.tabs = QTabWidget()
+        self.tabs.setObjectName("mainTabs")
+        self.tabs.addTab(scroll, "Traduzir Livro")
+
+        reader_widget = self._build_reader_tab()
+        self.tabs.addTab(reader_widget, "Ler Agora (Leitor ao Vivo)")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+
+        self.setCentralWidget(self.tabs)
+
+    def _build_reader_tab(self) -> QWidget:
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        top_bar = QHBoxLayout()
+        self.lbl_reader_book = QLabel("<b>Nenhum livro selecionado</b>")
+        self.lbl_reader_book.setStyleSheet("font-size: 13px; color: #38bdf8;")
+        top_bar.addWidget(self.lbl_reader_book)
+        top_bar.addStretch(1)
+
+        top_bar.addWidget(QLabel("Modo:"))
+        self.reader_mode_combo = QComboBox()
+        self.reader_mode_combo.addItem("Modo Leitura (Texto Fluido)", "reading")
+        self.reader_mode_combo.addItem("Modo Comparação (Lado a Lado)", "compare")
+        self.reader_mode_combo.currentIndexChanged.connect(self._on_reader_mode_changed)
+        top_bar.addWidget(self.reader_mode_combo)
+
+        self.btn_refresh_reader = QPushButton("Atualizar Leitor")
+        self.btn_refresh_reader.clicked.connect(self._refresh_reader)
+        top_bar.addWidget(self.btn_refresh_reader)
+
+        self.btn_correct_glossary = QPushButton("Corrigir no Glossário...")
+        self.btn_correct_glossary.clicked.connect(self._open_glossary_dialog)
+        top_bar.addWidget(self.btn_correct_glossary)
+
+        layout.addLayout(top_bar)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        left_box = QGroupBox("Capítulos do Livro")
+        left_layout = QVBoxLayout(left_box)
+        left_layout.setContentsMargins(6, 8, 6, 8)
+        self.reader_chapter_list = QListWidget()
+        self.reader_chapter_list.currentRowChanged.connect(self._on_reader_chapter_selected)
+        left_layout.addWidget(self.reader_chapter_list)
+        splitter.addWidget(left_box)
+
+        right_box = QGroupBox("Conteúdo do Capítulo")
+        right_layout = QVBoxLayout(right_box)
+        right_layout.setContentsMargins(6, 8, 6, 8)
+
+        self.reader_stack = QStackedWidget()
+
+        self.reader_browser = QTextBrowser()
+        self.reader_browser.setOpenExternalLinks(True)
+        self.reader_browser.setStyleSheet(
+            "font-size: 15px; line-height: 1.6; padding: 16px; background-color: #0f172a; color: #e2e8f0; border: none;"
+        )
+        self.reader_stack.addWidget(self.reader_browser)
+
+        self.reader_table = QTableWidget()
+        self.reader_table.setColumnCount(3)
+        self.reader_table.setHorizontalHeaderLabels([
+            "Original (Inglês)",
+            "Tradução (PT-BR) [Dê 2 cliques para editar]",
+            "Status",
+        ])
+        self.reader_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.reader_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.reader_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.reader_table.cellChanged.connect(self._on_reader_cell_changed)
+        self.reader_stack.addWidget(self.reader_table)
+
+        right_layout.addWidget(self.reader_stack)
+        splitter.addWidget(right_box)
+
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 3)
+        layout.addWidget(splitter, 1)
+
+        return widget
+
+    def _on_tab_changed(self, idx: int) -> None:
+        if idx == 1:
+            self._refresh_reader()
+
+    def _on_reader_mode_changed(self) -> None:
+        mode = self.reader_mode_combo.currentData()
+        if mode == "reading":
+            self.reader_stack.setCurrentIndex(0)
+        else:
+            self.reader_stack.setCurrentIndex(1)
+        self._display_chapter_content(self._current_reader_chapter)
+
+    def _on_chapter_done(self, chapter_idx: int) -> None:
+        if hasattr(self, "tabs") and self.tabs.currentIndex() == 1:
+            self._refresh_reader()
+
+    def _refresh_reader(self) -> None:
+        if not self.selected_input_path or not os.path.exists(self.selected_input_path):
+            self.lbl_reader_book.setText("<b>Nenhum livro selecionado</b>")
+            self.reader_chapter_list.clear()
+            self.reader_browser.clear()
+            self.reader_table.setRowCount(0)
+            return
+
+        book_hash = compute_file_hash(self.selected_input_path)
+        latest_job = self.job_store.get_latest_job(book_hash)
+        if not latest_job:
+            base_name = os.path.basename(self.selected_input_path)
+            self.lbl_reader_book.setText(f"<b>Livro:</b> {base_name} (inicie a tradução para gerar capítulos)")
+            self.reader_chapter_list.clear()
+            return
+
+        job_id = latest_job["job_id"]
+        self._current_reader_job_id = job_id
+        base_name = os.path.basename(self.selected_input_path)
+        self.lbl_reader_book.setText(
+            f"<b>Livro:</b> {base_name} • Motor: {latest_job['engine']} ({latest_job['model']})"
+        )
+
+        chapters = self.job_store.get_chapters(job_id)
+        cur_row = self.reader_chapter_list.currentRow()
+        self.reader_chapter_list.clear()
+
+        icon_map = {
+            "done": "🟢",
+            "translating": "🟡",
+            "pending": "⚪",
+            "failed": "🔴",
+            "skipped": "⏭",
+        }
+        for ch in chapters:
+            icon = icon_map.get(ch["status"], "⚪")
+            txt = f"{icon} Cap {ch['chapter']} — {ch['title']} ({ch['done_segments']}/{ch['total_segments']})"
+            self.reader_chapter_list.addItem(txt)
+
+        if chapters:
+            target_row = cur_row if (0 <= cur_row < len(chapters)) else 0
+            self.reader_chapter_list.setCurrentRow(target_row)
+
+    def _on_reader_chapter_selected(self, row: int) -> None:
+        if row < 0:
+            return
+        chapter_idx = row + 1
+        self._display_chapter_content(chapter_idx)
+
+    def _display_chapter_content(self, chapter_idx: int) -> None:
+        if not self._current_reader_job_id:
+            return
+        self._current_reader_chapter = chapter_idx
+        segments = self.job_store.get_segments(self._current_reader_job_id, chapter_idx)
+        self._current_reader_segments = segments
+        if not segments:
+            self.reader_browser.setHtml("<p style='color: #94a3b8;'>Nenhum segmento encontrado neste capítulo.</p>")
+            self.reader_table.setRowCount(0)
+            return
+
+        keys = [s["cache_key"] for s in segments]
+        cached_translations = self.cache.get_many(keys)
+
+        manual_keys = set()
+        with self.cache._lock:
+            for i in range(0, len(keys), 900):
+                chk = keys[i : i + 900]
+                ph = ",".join("?" for _ in chk)
+                cur = self.cache._conn.execute(
+                    f"SELECT cache_key FROM translations WHERE cache_key IN ({ph}) AND manual = 1", chk
+                )
+                for r in cur.fetchall():
+                    manual_keys.add(r[0])
+
+        mode = self.reader_mode_combo.currentData()
+        if mode == "reading":
+            html_parts = []
+            for s in segments:
+                tr = cached_translations.get(s["cache_key"])
+                text = tr if tr else f"<span style='color: #64748b;'>{s['source_text']}</span>"
+                html_parts.append(f"<p style='margin-bottom: 16px; font-size: 15px;'>{text}</p>")
+            self.reader_browser.setHtml("".join(html_parts))
+        else:
+            self._loading_reader = True
+            try:
+                self.reader_table.setRowCount(0)
+                for r, s in enumerate(segments):
+                    self.reader_table.insertRow(r)
+                    src_item = QTableWidgetItem(s["source_text"])
+                    src_item.setFlags(src_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+
+                    tr_text = cached_translations.get(s["cache_key"]) or ""
+                    dst_item = QTableWidgetItem(tr_text)
+                    dst_item.setFlags(dst_item.flags() | Qt.ItemFlag.ItemIsEditable)
+
+                    is_man = s["cache_key"] in manual_keys
+                    st_str = "Manual ✍️" if is_man else ("Traduzido" if tr_text else "Pendente")
+                    st_item = QTableWidgetItem(st_str)
+                    st_item.setFlags(st_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    if is_man:
+                        st_item.setForeground(QColor("#38bdf8"))
+                    elif tr_text:
+                        st_item.setForeground(QColor("#4ade80"))
+                    else:
+                        st_item.setForeground(QColor("#94a3b8"))
+
+                    self.reader_table.setItem(r, 0, src_item)
+                    self.reader_table.setItem(r, 1, dst_item)
+                    self.reader_table.setItem(r, 2, st_item)
+            finally:
+                self._loading_reader = False
+
+    def _on_reader_cell_changed(self, row: int, col: int) -> None:
+        if self._loading_reader or col != 1:
+            return
+        if not (0 <= row < len(self._current_reader_segments)):
+            return
+        seg = self._current_reader_segments[row]
+        item = self.reader_table.item(row, col)
+        if not item:
+            return
+        new_text = item.text()
+        cache_key = seg["cache_key"]
+        src = seg["source_text"]
+        self.cache.set(cache_key, src, new_text, manual=1)
+
+        st_item = self.reader_table.item(row, 2)
+        if st_item:
+            st_item.setText("Manual ✍️")
+            st_item.setForeground(QColor("#38bdf8"))
+        self._on_log_queued(f"[Leitor] Segmento {row + 1} editado e protegido com manual=1.")
+
+    def _on_log_queued(self, msg: str) -> None:
+        self._log_queue.append(msg)
+
+    def _on_progress_queued(self, current: int, total: int, message: str) -> None:
+        self._progress_queue.append((current, total, message))
+
+    def _drain_ui_queues(self) -> None:
+        if self._log_queue:
+            batch = []
+            while self._log_queue:
+                batch.append(self._log_queue.popleft())
+            self.logs_edit.appendPlainText("\n".join(batch))
+            self.logs_edit.document().setMaximumBlockCount(5000)
+
+        if self._progress_queue:
+            current, total, message = self._progress_queue[-1]
+            self._progress_queue.clear()
+            self._on_progress_changed(current, total, message)
+
+    def _export_partial_now(self) -> None:
+        if not self.selected_input_path or not os.path.exists(self.selected_input_path):
+            QMessageBox.warning(self, "Aviso", "Nenhum livro selecionado.")
+            return
+
+        out_dir = self._persist_output_dir()
+        base = os.path.basename(self.selected_input_path)
+        stem, ext = os.path.splitext(base)
+        ext = ext.lower()
+        mobi_fmt = self.mobi_combo.currentData()
+        out_ext = ext if ext not in (".mobi", ".azw3") else f".{mobi_fmt}"
+        partial_output = os.path.join(out_dir, f"{stem}_parcial{out_ext}")
+
+        self._on_log_queued(f"[Parcial] Exportando arquivo parcial de: {base}...")
+        QApplication.processEvents()
+
+        try:
+            engine = self.engine_combo.currentData()
+            provider_profile = self.provider_combo.currentData() if engine in ("openai_compat", "hybrid") else None
+            model_name = self.model_combo.currentText().strip()
+
+            base_translator = build_translator(
+                engine=engine,
+                source_lang=self.source_combo.currentData(),
+                target_lang=self.target_combo.currentData(),
+                ollama_url=self.ollama_url_edit.text().strip() or OllamaTranslator.DEFAULT_URL,
+                ollama_model=model_name or "qwen2.5:7b",
+                lmstudio_url=self.lmstudio_url_edit.text().strip() or LMStudioTranslator.DEFAULT_URL,
+                lmstudio_model=model_name or "local-model",
+                glossary=getattr(self, "_active_glossary", ""),
+                cache=self.cache,
+                provider_profile=provider_profile,
+                editorial_ptbr=self.editorial_chk.isChecked(),
+            )
+
+            res_path = export_partial(
+                input_path=self.selected_input_path,
+                output_path=partial_output,
+                base_translator=base_translator,
+                cache=self.cache,
+                bilingual=self.bilingual_check.isChecked(),
+                mobi_output_format=mobi_fmt,
+            )
+            self._on_log_queued(f"[Parcial] Arquivo parcial gerado com sucesso: {res_path}")
+            QMessageBox.information(
+                self,
+                "Arquivo Parcial Gerado",
+                f"O arquivo parcial com todo o conteúdo traduzido até o momento foi salvo em:\n\n{res_path}\n\nA tradução principal continuou em andamento sem qualquer pausa!",
+            )
+        except Exception as exc:
+            self._on_log_queued(f"[Parcial] Erro ao exportar arquivo parcial: {exc}")
+            QMessageBox.critical(self, "Erro na Exportação Parcial", str(exc))
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         self.drop_zone.dragEnterEvent(event)
@@ -1878,6 +2207,7 @@ class MainWindow(QMainWindow):
 
         self.btn_start.setEnabled(False)
         self.btn_cancel.setEnabled(True)
+        self.btn_export_partial.show()
         self.btn_show_file.hide()
         self.btn_save_as.hide()
         self.lbl_saved_path.hide()
@@ -1891,8 +2221,9 @@ class MainWindow(QMainWindow):
         self.trans_worker = TranslationWorker(
             self.selected_input_path, output_path, settings, self.cache
         )
-        self.trans_worker.progress_changed.connect(self._on_progress_changed)
-        self.trans_worker.log_added.connect(self.logs_edit.appendPlainText)
+        self.trans_worker.progress_changed.connect(self._on_progress_queued)
+        self.trans_worker.log_added.connect(self._on_log_queued)
+        self.trans_worker.chapter_done.connect(self._on_chapter_done)
         self.trans_worker.finished_ok.connect(self._on_translation_ok)
         self.trans_worker.cancelled.connect(self._on_translation_cancelled)
         self.trans_worker.failed.connect(self._on_translation_failed)
@@ -1921,6 +2252,7 @@ class MainWindow(QMainWindow):
     def _on_translation_ok(self, output_path: str) -> None:
         self.btn_start.setEnabled(True)
         self.btn_cancel.setEnabled(False)
+        self.btn_export_partial.hide()
         self.progress_bar.setValue(100)
         elapsed = time.monotonic() - self.trans_started_at
         self.lbl_step.setText("Tradução concluída com sucesso!")
@@ -1984,12 +2316,14 @@ class MainWindow(QMainWindow):
     def _on_translation_cancelled(self) -> None:
         self.btn_start.setEnabled(True)
         self.btn_cancel.setEnabled(False)
+        self.btn_export_partial.hide()
         self.lbl_step.setText("Pausado/Cancelado — progresso salvo no cache.")
         self.refresh_status()
 
     def _on_translation_failed(self, err: str) -> None:
         self.btn_start.setEnabled(True)
         self.btn_cancel.setEnabled(False)
+        self.btn_export_partial.hide()
         self.lbl_step.setText(f"Erro: {err}")
         QMessageBox.critical(self, "Erro na tradução", err)
         self.refresh_status()

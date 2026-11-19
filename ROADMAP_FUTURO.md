@@ -4,13 +4,13 @@ Documento de arquitetura e especificações planejadas para próximas versões d
 
 ## Visão Geral das Fases
 
-| Fase | Itens | Por quê nessa ordem |
-|---|---|---|
-| **0 – Fundação** | §0.1 Job por livro, §0.2 Chave de cache por termos relevantes | Pré-requisito do Leitor ao Vivo, Exportação Parcial, Seletor de Intervalo e edição de glossário sem retraduzir tudo |
-| **1 – Ganhos rápidos** | §3.1 `OpenAICompatibleProvider`, §4.4 Testar parágrafo, §4.1 Seletor de intervalo, §5 Google Aprimorado | Baixo custo, alto impacto imediato |
-| **2 – Qualidade** | §1 Analisador prévio, §1.4 Glossário por série, §6.1 Contexto entre lotes, §6.2 QA automático | Maior salto de qualidade literária |
-| **3 – UX ao vivo** | §2 Leitor ao Vivo, §2.2 Exportação parcial, §4.2 Streaming, §4.3 Buffer de UI | Depende da Fase 0 |
-| **Adiado** | §3.3 Pool multi-motor | Mistura estilos entre capítulos e fragmenta o cache |
+| Fase | Itens | Status | Por quê nessa ordem |
+|---|---|---|---|
+| **0 – Fundação** | §0.1 Job por livro, §0.2 Chave de cache por termos relevantes | ✅ Concluído | Pré-requisito do Leitor ao Vivo, Exportação Parcial, Seletor de Intervalo e edição de glossário sem retraduzir tudo |
+| **1 – Ganhos rápidos** | §3.1 `OpenAICompatibleProvider`, §4.4 Testar parágrafo, §4.1 Seletor de intervalo, §5 Google Aprimorado | ✅ Concluído | Baixo custo, alto impacto imediato |
+| **2 – Qualidade** | §1 Analisador prévio, §1.4 Glossário por série, §6.1 Contexto entre lotes, §6.2 QA automático, §5.5 Híbrido | ✅ Concluído | Maior salto de qualidade literária |
+| **3 – UX ao vivo** | §2 Leitor ao Vivo, §2.2 Exportação parcial, §4.2 Streaming, §4.3 Buffer de UI | ✅ Concluído | Depende da Fase 0 |
+| **Adiado** | §3.3 Pool multi-motor | ⏸ Adiado | Mistura estilos entre capítulos e fragmenta o cache |
 
 ---
 

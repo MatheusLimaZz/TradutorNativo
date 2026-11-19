@@ -9,7 +9,7 @@ from epub_processor import translate_epub
 from job_store import JobStore
 from mobi_processor import translate_mobi
 from pdf_processor import translate_pdf
-from translator_engine import BaseTranslator
+from translator_engine import BaseTranslator, CacheOnlyTranslator, TranslationCache
 
 SUPPORTED_EXTENSIONS = {".epub", ".pdf", ".mobi", ".azw3"}
 
@@ -82,4 +82,25 @@ def translate_book(
         job_store=job_store,
         chapter_range=chapter_range,
         chapter_done_cb=chapter_done_cb,
+    )
+
+
+def export_partial(
+    input_path: str,
+    output_path: str,
+    base_translator: BaseTranslator,
+    cache: Optional[TranslationCache] = None,
+    bilingual: bool = False,
+    mobi_output_format: str = "mobi",
+    chapter_range: Optional[tuple[int, int]] = None,
+) -> str:
+    """Generate a partial translated book from currently cached segments without making any network calls."""
+    cache_translator = CacheOnlyTranslator(base_translator, cache=cache)
+    return translate_book(
+        input_path=input_path,
+        output_path=output_path,
+        translator=cache_translator,
+        bilingual=bilingual,
+        mobi_output_format=mobi_output_format,
+        chapter_range=chapter_range,
     )

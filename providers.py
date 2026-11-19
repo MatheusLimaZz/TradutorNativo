@@ -35,6 +35,7 @@ class ProviderProfile:
     temperature: float = 0.2
     timeout: int = 180
     is_custom: bool = False
+    compact_format: bool = False
 
     def get_api_key(self) -> str:
         if not keyring:
@@ -76,6 +77,7 @@ class ProviderProfile:
             temperature=float(data.get("temperature", 0.2)),
             timeout=int(data.get("timeout", 180)),
             is_custom=bool(data.get("is_custom", False)),
+            compact_format=bool(data.get("compact_format", False)),
         )
 
 

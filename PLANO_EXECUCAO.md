@@ -338,9 +338,9 @@ Ao final de **cada fase**:
 | T2.5 Contexto entre lotes | ✅ |
 | T2.6 QA automático | ✅ |
 | T2.7 Híbrido Google + IA | ✅ |
-| T3.1 CacheOnly + exportação parcial | ⬜ |
-| T3.2 Leitor ao Vivo | ⬜ |
-| T3.3 Edição rápida | ⬜ |
-| T3.4 `[[N]]` + streaming | ⬜ |
-| T3.5 Buffer de UI | ⬜ |
+| T3.1 CacheOnly + exportação parcial | ✅ |
+| T3.2 Leitor ao Vivo | ✅ |
+| T3.3 Edição rápida | ✅ |
+| T3.4 `[[N]]` + streaming | ✅ |
+| T3.5 Buffer de UI | ✅ |
 | ✅ (já feito) Espaço após pontuação e aspas no Google | ✅ |

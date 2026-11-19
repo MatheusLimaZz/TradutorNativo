@@ -20,11 +20,12 @@ from glossary import Glossary, GlossaryEntry
 from job_store import JobStore
 from mobi_processor import find_ebook_convert, translate_mobi
 from pdf_processor import translate_pdf
-from pipeline import translate_book
+from pipeline import export_partial, translate_book
 from providers import ProviderProfile
 from qa import check_segment, run_qa_batch
 from translator_engine import (
     BaseTranslator,
+    CacheOnlyTranslator,
     GoogleBatchTranslator,
     HybridTranslator,
     LMStudioTranslator,
@@ -1010,6 +1011,148 @@ class BookTranslatorTests(unittest.TestCase):
         self.assertIn("Contexto anterior", user_content)
         self.assertIn("First line.", user_content)
         self.assertIn("Segunda linha.", user_content)
+
+    def test_cache_only_translator_and_partial_export(self) -> None:
+        """CacheOnlyTranslator generates partial EPUB with cached chapters translated and rest untouched."""
+        in_epub = os.path.join(self.tmpdir, "sample_4ch.epub")
+        out_partial = os.path.join(self.tmpdir, "sample_partial.epub")
+
+        # 4-chapter EPUB
+        with zipfile.ZipFile(in_epub, "w") as z:
+            z.writestr("mimetype", "application/epub+zip")
+            z.writestr(
+                "META-INF/container.xml",
+                """<?xml version="1.0"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+                </container>""",
+            )
+            z.writestr(
+                "content.opf",
+                """<?xml version="1.0" encoding="utf-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+                  <manifest>
+                    <item id="c1" href="chap1.html" media-type="application/xhtml+xml"/>
+                    <item id="c2" href="chap2.html" media-type="application/xhtml+xml"/>
+                    <item id="c3" href="chap3.html" media-type="application/xhtml+xml"/>
+                    <item id="c4" href="chap4.html" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="c1"/><itemref idref="c2"/><itemref idref="c3"/><itemref idref="c4"/>
+                  </spine>
+                </package>""",
+            )
+            z.writestr("chap1.html", "<html><body><p>Hello world from chapter one.</p></body></html>")
+            z.writestr("chap2.html", "<html><body><p>Hello world from chapter two.</p></body></html>")
+            z.writestr("chap3.html", "<html><body><p>Hello world from chapter three.</p></body></html>")
+            z.writestr("chap4.html", "<html><body><p>Hello world from chapter four.</p></body></html>")
+
+        # Pre-cache only chapters 1 and 2
+        k1 = self.translator._cache_key("Hello world from chapter one.")
+        k2 = self.translator._cache_key("Hello world from chapter two.")
+        self.cache.set(k1, "Hello world from chapter one.", "Olá mundo do capítulo um.")
+        self.cache.set(k2, "Hello world from chapter two.", "Olá mundo do capítulo dois.")
+
+        # Export partial
+        export_partial(
+            input_path=in_epub,
+            output_path=out_partial,
+            base_translator=self.translator,
+            cache=self.cache,
+        )
+
+        with zipfile.ZipFile(out_partial, "r") as z_out:
+            c1_out = z_out.read("chap1.html").decode("utf-8")
+            c2_out = z_out.read("chap2.html").decode("utf-8")
+            c3_out = z_out.read("chap3.html").decode("utf-8")
+            c4_out = z_out.read("chap4.html").decode("utf-8")
+
+        self.assertIn("Olá mundo do capítulo um.", c1_out)
+        self.assertIn("Olá mundo do capítulo dois.", c2_out)
+        # Chapters 3 and 4 were not cached, so they remain in English untouched
+        self.assertIn("Hello world from chapter three.", c3_out)
+        self.assertIn("Hello world from chapter four.", c4_out)
+
+    def test_manual_translation_cache_protection(self) -> None:
+        """Manual translation edits (manual=1) are strictly preserved against automatic set_many overwrites."""
+        key = "test_key_manual"
+        src = "The hero stood tall."
+        manual_edit = "O herói permaneceu altivo (edição manual)."
+        auto_overwrite = "O herói ficou de pé (automático)."
+
+        # 1. Set manual edit
+        self.cache.set(key, src, manual_edit, manual=1)
+        self.assertEqual(self.cache.get(key), manual_edit)
+
+        # 2. Automated batch tries to overwrite
+        self.cache.set_many([(key, src, auto_overwrite)])
+        self.assertEqual(self.cache.get(key), manual_edit)  # Must still be manual edit!
+
+        # 3. New manual edit can overwrite existing manual edit
+        new_manual = "O herói permaneceu de pé com bravura."
+        self.cache.set(key, src, new_manual, manual=1)
+        self.assertEqual(self.cache.get(key), new_manual)
+
+    def test_compact_format_and_streaming(self) -> None:
+        """Compact format [[N]] parses correctly, bisects on missing markers, and supports SSE streaming."""
+        tr = OpenAICompatibleTranslator(
+            base_url="http://localhost:11434/v1",
+            model="compact-model",
+            compact_format=True,
+            cache=self.cache,
+        )
+
+        # 1. Successful compact parsing
+        class MockCompactResponse:
+            status_code = 200
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "[[0]] Linha zero traduzida.\n[[1]] Linha um traduzida."
+                            }
+                        }
+                    ]
+                }
+
+        with patch("requests.post", return_value=MockCompactResponse()):
+            res = tr._translate_group(["Line zero.", "Line one."])
+        self.assertEqual(res, ["Linha zero traduzida.", "Linha um traduzida."])
+
+        # 2. SSE streaming incremental callback
+        sse_lines = [
+            b'data: {"choices": [{"delta": {"content": "[[0]] Segmento zero"}}]}',
+            b'data: {"choices": [{"delta": {"content": "\\n[[1]] Segmento um"}}]}',
+            b'data: {"choices": [{"delta": {"content": " finalizado\\n"}}]}',
+            b'data: [DONE]',
+        ]
+
+        class MockSSEResponse:
+            status_code = 200
+
+            def raise_for_status(self):
+                pass
+
+            def iter_lines(self):
+                return iter(sse_lines)
+
+        emitted_segments = {}
+
+        def _on_seg(idx, text):
+            emitted_segments[idx] = text
+
+        with patch("requests.post", return_value=MockSSEResponse()):
+            tr._call_chat_stream("sys", "user", on_segment=_on_seg)
+
+        self.assertIn(0, emitted_segments)
+        self.assertEqual(emitted_segments[0], "Segmento zero")
+        self.assertIn(1, emitted_segments)
+        self.assertIn("Segmento um", emitted_segments[1])
 
 
 if __name__ == "__main__":

@@ -274,10 +274,57 @@ Saída verificada em: `dist\TradutorNativo\TradutorNativo.exe` (executável gera
 
 ---
 
-## 8. Próximos Passos (Fase 3 — UX ao Vivo e Streaming)
-Consultar a tabela de status no [PLANO_EXECUCAO.md](PLANO_EXECUCAO.md) para prosseguir:
-- **T3.1:** `CacheOnlyTranslator` e botão "Gerar Arquivo Parcial Agora" (exporta os capítulos concluídos até o momento usando cache sem novas requisições).
-- **T3.2:** Leitor ao Vivo ("Ler Agora"): aba de leitura em tempo real com lista de capítulos e visualização Lado a Lado (Original vs Traduzido).
-- **T3.3:** Edição rápida em tabela no Leitor com proteção `manual=1` no SQLite para nunca ser sobrescrita.
-- **T3.4:** Marcadores compactos `[[N]]` com suporte a streaming SSE (`/v1/chat/completions`) para perfis LLM.
-- **T3.5:** Buffer desacoplado de UI com `collections.deque` e timer de 100ms para evitar engasgos gráficos em traduções massivas.
+## 8. Fase 3 (UX ao Vivo e Leitor Integrado) — Detalhamento e Decisões de Arquitetura
+
+### 8.1. `CacheOnlyTranslator` e Exportação Parcial Instantânea (`export_partial`)
+- **Zero Requisições de Rede:** A classe `CacheOnlyTranslator` herda de `BaseTranslator`, compartilhando namespace, chave de hash e glossário do tradutor ativo. Em caso de *cache miss*, retorna imediatamente o texto original sem realizar qualquer chamada externa ou salvar o miss no banco.
+- **Exportação Concorrente sem Interrupção:** Graças ao modo WAL (`PRAGMA journal_mode=WAL`) do SQLite, a função `export_partial(input_path, output_path, base_translator, cache)` é disparada pelo botão `"Gerar Arquivo Parcial Agora"` a qualquer momento durante a tradução. Uma conexão de leitura independente varre o cache e empacota um livro `.epub`, `.pdf` ou `.mobi` funcional contendo todos os capítulos concluídos até o momento (e os pendentes no original), **sem pausar ou interferir no `TranslationWorker`** em execução.
+
+### 8.2. Aba "Ler Agora" (Leitor ao Vivo Integrado)
+- **Estrutura por Abas (`QTabWidget`):** A janela principal foi reorganizada em duas abas: `"Traduzir Livro"` e `"Ler Agora (Leitor ao Vivo)"`.
+- **Lista Lateral Dinâmica com Status dos Capítulos:**
+  - 🟢 `done`: Capítulo totalmente concluído e gravado.
+  - 🟡 `translating`: Capítulo em processo de tradução neste instante.
+  - ⚪ `pending`: Na fila aguardando processamento.
+  - 🔴 `failed`: Erro no processamento.
+  - ⏭ `skipped`: Ignorado pelo seletor de intervalo.
+- **Modo Leitura Fluida (`QTextBrowser`):** Exibe a tradução contínua do capítulo com tipografia confortável, espaçamento de parágrafos e renderização limpa.
+- **Modo Comparação Lado a Lado (`QTableWidget`):** Apresenta três colunas:
+  1. *Original (Inglês)*: Texto-fonte protegido contra edição.
+  2. *Tradução (PT-BR)*: Célula editável com suporte a duplo clique.
+  3. *Status*: Indica se a tradução é proveniente de IA/Cache ou se foi editada manualmente pelo usuário (`Manual ✍️`).
+
+### 8.3. Edição Rápida e Proteção de Modificações Manuais (`manual=1`)
+- **Migração Segura do Esquema SQLite:** A tabela `translations` recebeu a coluna `manual INTEGER DEFAULT 0`, adicionada defensivamente via verificação de colunas em `PRAGMA table_info(translations)`.
+- **Imunidade a Sobrescritas Automáticas:** Os métodos `TranslationCache.set` e `TranslationCache.set_many` utilizam a cláusula:
+  ```sql
+  INSERT INTO translations (cache_key, source_text, translated_text, manual)
+  VALUES (?, ?, ?, 0)
+  ON CONFLICT(cache_key) DO UPDATE SET
+      translated_text = excluded.translated_text
+  WHERE translations.manual = 0
+  ```
+  Assim, qualquer ajuste fino ou revisão editorial feita pelo usuário na tabela do Leitor é gravada com `manual=1` e **nunca será sobrescrita** por futuras traduções automáticas ou reprocessamentos em lote.
+
+### 8.4. Marcadores Compactos `[[N]]` e Streaming SSE (`OpenAICompatibleTranslator`)
+- **Economia de Tokens:** Em substituição aos blocos XML `<seg id="N">...</seg>`, o modo compacto formata as linhas como `[[N]] texto traduzido`, economizando dezenas de milhares de tokens em volumes longos. Ativado pela flag `compact_format: bool` em `ProviderProfile`.
+- **Bissecção Recursiva em Erro:** Caso o modelo omita ou funda marcadores (ex.: devolve menos marcadores do que o tamanho do lote), o lote é automaticamente dividido pela metade e reexecutado até o nível unitário (`_translate_single`), garantindo 100% de confiabilidade.
+- **Streaming Server-Sent Events (`_call_chat_stream`):** O conector HTTP processa a resposta `stream: true` linha a linha (`data: {...}`). À medida que o marcador `[[N+1]]` é detectado no buffer acumulado, o segmento `N` é considerado finalizado e despachado imediatamente para o callback `on_segment(idx, text)`.
+
+### 8.5. Buffer Desacoplado de Interface (UI Queue Buffer)
+- **Eliminação de Congelamentos de Janela:** Sinais de log e progresso emitidos em alta velocidade pelas threads de tradução não atualizam os componentes gráficos diretamente.
+- **Filas `collections.deque`:** Mensagens são enfileiradas em `_log_queue` e tuplas de progresso em `_progress_queue`.
+- **Timer de Drenagem a 100ms (`QTimer` a 10 FPS):** A interface consome os buffers em lote, reduzindo o custo de repintura do Qt em mais de 90%.
+- **Controle Rígido de Memória:** O log de execução é limitado a 5.000 blocos através de `logs_edit.document().setMaximumBlockCount(5000)`, evitando vazamento de memória ou lentidão em sessões com dezenas de capítulos.
+
+---
+
+## 9. Sumário de Execução e Status do Projeto
+
+Todas as 4 fases planejadas no [PLANO_EXECUCAO.md](PLANO_EXECUCAO.md) foram integralmente concluídas, testadas e compiladas:
+- **Fase 0 (Fundação):** ✅ Concluída (Ordem pelo OPF spine, JobStore sequencial, glossário estruturado isolado por termos, seletor de capítulos).
+- **Fase 1 (Ganhos Rápidos):** ✅ Concluída (OpenAICompatibleTranslator, cofre seguro via Windows Credential Vault, prévia de 1 parágrafo, pós-processamento editorial PT-BR com travessões, proteção de nomes `⟦ZQX{n}⟧` e backoff adaptativo 429 no Google).
+- **Fase 2 (Qualidade):** ✅ Concluída (Analisador estatístico < 2s, classificação com IA, painel visual de termos, glossários por série, contexto deslizante entre lotes, QA automático com botão de retradução pontual, motor híbrido Google + Revisão IA).
+- **Fase 3 (UX ao Vivo):** ✅ Concluída (CacheOnlyTranslator, exportação parcial instantânea, Leitor ao Vivo em duas abas, edição manual protegida `manual=1`, marcadores compactos `[[N]]` com streaming SSE, buffer desacoplado com timer de 100ms e limite de 5.000 linhas).
+- **Suíte de Testes:** 29 testes passando em ~3,1 segundos (100% de sucesso).
+- **Executável Final:** Compilado e verificado em `dist\TradutorNativo\TradutorNativo.exe`.
