@@ -800,9 +800,9 @@ class OpenAICompatibleTranslator(BaseTranslator):
     @staticmethod
     def _normalize_v1_url(base_url: str) -> str:
         url = (base_url or "http://localhost:11434/v1").strip().rstrip("/")
-        if not url.endswith("/v1"):
-            url = f"{url}/v1"
-        return url
+        if url.endswith("/openai") or url.endswith("/v1"):
+            return url
+        return f"{url}/v1"
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
