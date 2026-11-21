@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import replace
 import json
 import os
 import shutil
@@ -59,12 +60,17 @@ from mobi_processor import find_ebook_convert
 from pipeline import SUPPORTED_EXTENSIONS, export_partial, extract_preview_snippet, list_book_units, translate_book
 from providers import (
     ProviderProfile,
+    discover_local_servers,
     get_profile_by_id,
+    get_profile_models,
+    is_local_profile,
+    is_ollama_profile,
     load_profiles,
     reset_default_profiles,
     save_profiles,
 )
 from qa import check_segment, run_qa_batch
+from section_classifier import section_icon
 from translator_engine import (
     BaseTranslator,
     CacheOnlyTranslator,
@@ -310,39 +316,74 @@ class StatusWorker(QObject):
 
     def run(self) -> None:
         try:
-            ollama_info = OllamaTranslator.check_status(self.ollama_url)
-            lmstudio_info = LMStudioTranslator.check_status(self.lmstudio_url)
+            local_info = discover_local_servers(self.ollama_url, self.lmstudio_url)
             ebook_convert = find_ebook_convert()
             cache_count = self.cache.count()
 
-            # Local auto-discovery on ports 11434, 1234, 8080, 1337
-            import concurrent.futures
-            import requests
-
-            def _test_port(p: int) -> Optional[int]:
-                try:
-                    resp = requests.get(f"http://localhost:{p}/v1/models", timeout=0.25)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        if isinstance(data, dict) and "data" in data:
-                            return p
-                except Exception:
-                    pass
-                return None
-
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-                results = ex.map(_test_port, [11434, 1234, 8080, 1337])
-                discovered_ports = [p for p in results if p is not None]
-
             self.status_ready.emit(
                 {
-                    "ollama": ollama_info,
-                    "lmstudio": lmstudio_info,
+                    "ollama": local_info["ollama"],
+                    "lmstudio": local_info["lmstudio"],
+                    "discovered_ports": local_info["discovered_ports"],
+                    "all_local_online": local_info["all_local_online"],
+                    "servers": local_info["servers"],
                     "calibre_found": bool(ebook_convert),
                     "cache_segments": cache_count,
-                    "discovered_ports": discovered_ports,
                 }
             )
+        finally:
+            self._running = False
+
+
+class PartialExportWorker(QObject):
+    export_ok = Signal(str)
+    export_failed = Signal(str)
+
+    def __init__(
+        self,
+        input_path: str,
+        output_path: str,
+        base_translator: BaseTranslator,
+        cache: TranslationCache,
+        bilingual: bool,
+        mobi_output_format: str,
+        chapter_range: Optional[tuple[int, int]] = None,
+        skip_non_narrative: bool = False,
+    ) -> None:
+        super().__init__()
+        self.input_path = input_path
+        self.output_path = output_path
+        self.base_translator = base_translator
+        self.cache = cache
+        self.bilingual = bilingual
+        self.mobi_output_format = mobi_output_format
+        self.chapter_range = chapter_range
+        self.skip_non_narrative = skip_non_narrative
+        self._running = False
+
+    def isRunning(self) -> bool:
+        return self._running
+
+    def start(self) -> None:
+        self._running = True
+        t = threading.Thread(target=self.run, daemon=True)
+        t.start()
+
+    def run(self) -> None:
+        try:
+            res_path = export_partial(
+                input_path=self.input_path,
+                output_path=self.output_path,
+                base_translator=self.base_translator,
+                cache=self.cache,
+                bilingual=self.bilingual,
+                mobi_output_format=self.mobi_output_format,
+                chapter_range=self.chapter_range,
+                skip_non_narrative=self.skip_non_narrative,
+            )
+            self.export_ok.emit(res_path)
+        except Exception as exc:
+            self.export_failed.emit(str(exc))
         finally:
             self._running = False
 
@@ -453,6 +494,7 @@ class TranslationWorker(QThread):
                 job_store=self.job_store,
                 chapter_range=self.settings.get("chapter_range"),
                 chapter_done_cb=self.chapter_done.emit,
+                skip_non_narrative=bool(self.settings.get("skip_non_narrative", False)),
             )
 
             self._emit_log(f"Concluído! Arquivo salvo em: {final_path}")
@@ -793,10 +835,17 @@ class PreviewDialog(QDialog):
 class BookGlossaryDialog(QDialog):
     """Interactive pre-translation decision panel for book glossary management."""
 
-    def __init__(self, book_path: str, book_hash: str, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        book_path: str,
+        book_hash: str,
+        parent: Optional[QWidget] = None,
+        active_profile: Optional[ProviderProfile] = None,
+    ) -> None:
         super().__init__(parent)
         self.book_path = book_path
         self.book_hash = book_hash
+        self.active_profile = active_profile
         self.glossary: Glossary = load_book_glossary(book_hash)
         self.analysis_result = None
         self.setWindowTitle("Glossário Estruturado do Livro")
@@ -953,11 +1002,11 @@ class BookGlossaryDialog(QDialog):
             QMessageBox.warning(self, "Aviso", "Execute a análise estatística primeiro (Passo 1).")
             return
         profiles = load_profiles()
-        if not profiles:
+        if not profiles and not self.active_profile:
             QMessageBox.warning(self, "Aviso", "Nenhum perfil de IA configurado.")
             return
 
-        active_prof = profiles[0]
+        active_prof = self.active_profile or next((p for p in profiles if not is_local_profile(p)), profiles[0])
         self.btn_ai_classify.setEnabled(False)
         self.btn_ai_classify.setText("Classificando com IA...")
         QApplication.processEvents()
@@ -1176,11 +1225,13 @@ class MainWindow(QMainWindow):
         self.status_worker: Optional[StatusWorker] = None
         self.pull_worker: Optional[OllamaPullWorker] = None
         self.trans_worker: Optional[TranslationWorker] = None
+        self._partial_worker: Optional[PartialExportWorker] = None
         self.trans_started_at: float = 0.0
         self._qa_problematic_segments: list[dict] = []
         self._qa_affected_chapters: list[int] = []
         self._qa_current_job_id: Optional[str] = None
         self._active_glossary: Optional[Glossary] = None
+        self._book_units: list[dict] = []
 
         # UI decoupling buffer (T3.5)
         self._log_queue: deque[str] = deque()
@@ -1222,7 +1273,7 @@ class MainWindow(QMainWindow):
         title_lbl = QLabel("Tradutor de Livros — EPUB, PDF e MOBI")
         title_lbl.setObjectName("titleLabel")
         sub_lbl = QLabel(
-            "App Desktop 100% Nativo • Preserva formatação, imagens e layout • Google 8x Paralelo, Ollama & LM Studio"
+            "App Desktop 100% Nativo • Preserva formatação, imagens e layout • Google 4x Paralelo, IA em Nuvem & IA Local Unificada"
         )
         sub_lbl.setObjectName("subtitleLabel")
         title_col.addWidget(title_lbl)
@@ -1234,26 +1285,20 @@ class MainWindow(QMainWindow):
         header_row.addWidget(self.btn_open_out_top)
         root_layout.addLayout(header_row)
 
-        # Status Group
-        status_group = QGroupBox("Status do Sistema, Ollama & LM Studio")
+        # Status Group (Unified Local AI + Calibre + Cache)
+        status_group = QGroupBox("Status do Sistema & IA Local")
         status_layout = QVBoxLayout(status_group)
         status_layout.setSpacing(10)
 
         badges_row = QHBoxLayout()
-        self.lbl_ollama_badge = QLabel("● Ollama: verificando...")
-        self.lbl_ollama_badge.setProperty("class", "badge")
-        self.lbl_lmstudio_badge = QLabel("● LM Studio: verificando...")
-        self.lbl_lmstudio_badge.setProperty("class", "badge")
-        self.lbl_discovered_badge = QLabel("● APIs Locais: verificando...")
-        self.lbl_discovered_badge.setProperty("class", "badge")
+        self.lbl_local_ai_badge = QLabel("● IA Local: verificando...")
+        self.lbl_local_ai_badge.setProperty("class", "badge")
         self.lbl_calibre_badge = QLabel("● Calibre: verificando...")
         self.lbl_calibre_badge.setProperty("class", "badge")
         self.lbl_cache_badge = QLabel("Cache: 0 segmentos")
         self.lbl_cache_badge.setProperty("class", "badge")
 
-        badges_row.addWidget(self.lbl_ollama_badge)
-        badges_row.addWidget(self.lbl_lmstudio_badge)
-        badges_row.addWidget(self.lbl_discovered_badge)
+        badges_row.addWidget(self.lbl_local_ai_badge)
         badges_row.addWidget(self.lbl_calibre_badge)
         badges_row.addWidget(self.lbl_cache_badge)
         badges_row.addStretch(1)
@@ -1267,28 +1312,20 @@ class MainWindow(QMainWindow):
         status_layout.addLayout(badges_row)
 
         urls_grid = QGridLayout()
-        urls_grid.addWidget(QLabel("URL do Ollama:"), 0, 0)
-        self.ollama_url_edit = QLineEdit(OllamaTranslator.DEFAULT_URL)
-        urls_grid.addWidget(self.ollama_url_edit, 0, 1)
-
-        urls_grid.addWidget(QLabel("URL do LM Studio:"), 0, 2)
-        self.lmstudio_url_edit = QLineEdit(LMStudioTranslator.DEFAULT_URL)
-        urls_grid.addWidget(self.lmstudio_url_edit, 0, 3)
-
-        urls_grid.addWidget(QLabel("Baixar no Ollama:"), 1, 0)
+        urls_grid.addWidget(QLabel("Baixar no Ollama:"), 0, 0)
         self.pull_combo = QComboBox()
         self.pull_combo.addItem("gemma3:4b (Recomendado RTX 3050 ~3.3 GB)", "gemma3:4b")
         self.pull_combo.addItem("qwen2.5:7b (Máxima qualidade ~4.7 GB)", "qwen2.5:7b")
         self.pull_combo.addItem("llama3.2:3b (Ultra leve ~2.0 GB)", "llama3.2:3b")
-        urls_grid.addWidget(self.pull_combo, 1, 1, 1, 2)
+        urls_grid.addWidget(self.pull_combo, 0, 1, 1, 2)
 
         self.btn_pull = QPushButton("Baixar Modelo")
         self.btn_pull.clicked.connect(self._pull_ollama_model)
-        urls_grid.addWidget(self.btn_pull, 1, 3)
+        urls_grid.addWidget(self.btn_pull, 0, 3)
 
-        self.lbl_pull_status = QLabel("")
+        self.lbl_pull_status = QLabel("URLs dos servidores locais (Ollama/LM Studio) configuráveis em 'Editar Perfis...'.")
         self.lbl_pull_status.setStyleSheet("color: #94a3b8; font-size: 12px;")
-        urls_grid.addWidget(self.lbl_pull_status, 2, 0, 1, 4)
+        urls_grid.addWidget(self.lbl_pull_status, 1, 0, 1, 4)
         status_layout.addLayout(urls_grid)
         root_layout.addWidget(status_group)
 
@@ -1320,19 +1357,12 @@ class MainWindow(QMainWindow):
 
         cfg_grid.addWidget(QLabel("Motor de Tradução:"), 0, 0)
         self.engine_combo = QComboBox()
-        self.engine_combo.addItem("Google Translate (Gratuito — Ultra Rápido 8x Paralelo)", "google")
+        self.engine_combo.addItem("Google Translate (Gratuito — 4x Paralelo)", "google")
+        self.engine_combo.addItem("IA em Nuvem (Gemini, Groq, OpenRouter...)", "openai_compat")
+        self.engine_combo.addItem("IA Local (Ollama, LM Studio e servidores /v1)", "local_llm")
         self.engine_combo.addItem("Híbrido (Google Rápido + Revisão IA)", "hybrid")
-        self.engine_combo.addItem("Provedor em Nuvem / OpenAI (Gemini, Groq, OpenRouter...)", "openai_compat")
-        self.engine_combo.addItem("Ollama (IA Local — Melhor Qualidade Literária)", "ollama")
-        self.engine_combo.addItem("LM Studio (IA Local — Servidor :1234)", "lmstudio")
         self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
         cfg_grid.addWidget(self.engine_combo, 0, 1)
-
-        self.lbl_model = QLabel("Modelo:")
-        cfg_grid.addWidget(self.lbl_model, 0, 2)
-        self.model_combo = QComboBox()
-        self.model_combo.setEditable(True)
-        cfg_grid.addWidget(self.model_combo, 0, 3)
 
         self.lbl_provider = QLabel("Perfil:")
         self.lbl_provider.hide()
@@ -1340,6 +1370,7 @@ class MainWindow(QMainWindow):
 
         self.provider_row = QHBoxLayout()
         self.provider_combo = QComboBox()
+        self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         self.btn_edit_providers = QPushButton("Editar Perfis...")
         self.btn_edit_providers.clicked.connect(self._open_provider_dialog)
         self.provider_row.addWidget(self.provider_combo, 1)
@@ -1349,7 +1380,25 @@ class MainWindow(QMainWindow):
         self.provider_widget.hide()
         cfg_grid.addWidget(self.provider_widget, 0, 3)
 
-        cfg_grid.addWidget(QLabel("Idioma de Origem:"), 1, 0)
+        self.lbl_model = QLabel("Modelo Local:")
+        self.lbl_model.hide()
+        cfg_grid.addWidget(self.lbl_model, 1, 0)
+        local_model_row = QHBoxLayout()
+        local_model_row.setContentsMargins(0, 0, 0, 0)
+        self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        self.btn_refresh_local_models = QPushButton("↻")
+        self.btn_refresh_local_models.setToolTip("Atualizar lista de modelos locais disponíveis")
+        self.btn_refresh_local_models.setFixedWidth(36)
+        self.btn_refresh_local_models.clicked.connect(self.refresh_status)
+        local_model_row.addWidget(self.model_combo, 1)
+        local_model_row.addWidget(self.btn_refresh_local_models)
+        self.local_model_widget = QWidget()
+        self.local_model_widget.setLayout(local_model_row)
+        self.local_model_widget.hide()
+        cfg_grid.addWidget(self.local_model_widget, 1, 1, 1, 3)
+
+        cfg_grid.addWidget(QLabel("Idioma de Origem:"), 2, 0)
         self.source_combo = QComboBox()
         for label, val in [
             ("Detectar automaticamente", "auto"),
@@ -1364,9 +1413,9 @@ class MainWindow(QMainWindow):
             ("Russo (Russian)", "Russian"),
         ]:
             self.source_combo.addItem(label, val)
-        cfg_grid.addWidget(self.source_combo, 1, 1)
+        cfg_grid.addWidget(self.source_combo, 2, 1)
 
-        cfg_grid.addWidget(QLabel("Idioma de Destino:"), 1, 2)
+        cfg_grid.addWidget(QLabel("Idioma de Destino:"), 2, 2)
         self.target_combo = QComboBox()
         for label, val in [
             ("Português (Brasil)", "Português do Brasil"),
@@ -1377,14 +1426,14 @@ class MainWindow(QMainWindow):
             ("Italiano (Italian)", "Italian"),
         ]:
             self.target_combo.addItem(label, val)
-        cfg_grid.addWidget(self.target_combo, 1, 3)
+        cfg_grid.addWidget(self.target_combo, 2, 3)
 
-        cfg_grid.addWidget(QLabel("Saída p/ MOBI/AZW3:"), 2, 0)
+        cfg_grid.addWidget(QLabel("Saída p/ MOBI/AZW3:"), 3, 0)
         self.mobi_combo = QComboBox()
         self.mobi_combo.addItem("Manter .mobi (via Calibre)", "mobi")
         self.mobi_combo.addItem("Gerar .epub (estrutura mais fiel)", "epub")
         self.mobi_combo.addItem("Gerar .azw3 (via Calibre)", "azw3")
-        cfg_grid.addWidget(self.mobi_combo, 2, 1)
+        cfg_grid.addWidget(self.mobi_combo, 3, 1)
 
         opt_row = QHBoxLayout()
         self.bilingual_check = QCheckBox("Modo Bilíngue (original acima)")
@@ -1396,10 +1445,10 @@ class MainWindow(QMainWindow):
         opt_row.addWidget(self.bilingual_check)
         opt_row.addWidget(self.editorial_chk)
         opt_row.addWidget(self.context_chk)
-        cfg_grid.addLayout(opt_row, 2, 2, 1, 2)
+        cfg_grid.addLayout(opt_row, 3, 2, 1, 2)
 
         self.lbl_glossary = QLabel("Glossário / Instruções p/ IA (opcional):")
-        cfg_grid.addWidget(self.lbl_glossary, 3, 0, Qt.AlignmentFlag.AlignTop)
+        cfg_grid.addWidget(self.lbl_glossary, 4, 0, Qt.AlignmentFlag.AlignTop)
         gloss_row = QHBoxLayout()
         self.glossary_edit = QPlainTextEdit()
         self.glossary_edit.setMaximumHeight(64)
@@ -1411,9 +1460,9 @@ class MainWindow(QMainWindow):
         self.btn_manage_glossary.setToolTip("Abrir painel visual de termos, entidades e glossário deste livro")
         self.btn_manage_glossary.clicked.connect(self._open_glossary_dialog)
         gloss_row.addWidget(self.btn_manage_glossary)
-        cfg_grid.addLayout(gloss_row, 3, 1, 1, 3)
+        cfg_grid.addLayout(gloss_row, 4, 1, 1, 3)
 
-        cfg_grid.addWidget(QLabel("Intervalo:"), 4, 0)
+        cfg_grid.addWidget(QLabel("Intervalo:"), 5, 0)
         range_row = QHBoxLayout()
         self.range_group = QButtonGroup(self)
         self.radio_entire_book = QRadioButton("Livro inteiro")
@@ -1422,18 +1471,16 @@ class MainWindow(QMainWindow):
         self.range_group.addButton(self.radio_entire_book)
         self.range_group.addButton(self.radio_range_book)
 
-        self.spin_range_start = QSpinBox()
-        self.spin_range_start.setRange(1, 9999)
-        self.spin_range_start.setValue(1)
-        self.spin_range_start.setEnabled(False)
+        self.combo_range_start = QComboBox()
+        self.combo_range_start.setMinimumWidth(160)
+        self.combo_range_start.setEnabled(False)
 
-        self.lbl_range_to = QLabel("ao:")
+        self.lbl_range_to = QLabel("até:")
         self.lbl_range_to.setEnabled(False)
 
-        self.spin_range_end = QSpinBox()
-        self.spin_range_end.setRange(1, 9999)
-        self.spin_range_end.setValue(1)
-        self.spin_range_end.setEnabled(False)
+        self.combo_range_end = QComboBox()
+        self.combo_range_end.setMinimumWidth(160)
+        self.combo_range_end.setEnabled(False)
 
         self.lbl_units_info = QLabel("")
         self.lbl_units_info.setStyleSheet("color: #64748b; font-size: 11px;")
@@ -1442,14 +1489,19 @@ class MainWindow(QMainWindow):
 
         range_row.addWidget(self.radio_entire_book)
         range_row.addWidget(self.radio_range_book)
-        range_row.addWidget(self.spin_range_start)
+        range_row.addWidget(self.combo_range_start)
         range_row.addWidget(self.lbl_range_to)
-        range_row.addWidget(self.spin_range_end)
+        range_row.addWidget(self.combo_range_end)
         range_row.addWidget(self.lbl_units_info)
         range_row.addStretch(1)
-        cfg_grid.addLayout(range_row, 4, 1, 1, 3)
+        cfg_grid.addLayout(range_row, 5, 1, 1, 3)
 
-        cfg_grid.addWidget(QLabel("Salvar livros em:"), 5, 0)
+        self.chk_skip_non_narrative = QCheckBox("Pular elementos não narrativos (Capa, Folha de Rosto, Ficha, Sumário)")
+        self.chk_skip_non_narrative.setChecked(True)
+        self.chk_skip_non_narrative.toggled.connect(self._on_skip_non_narrative_toggled)
+        cfg_grid.addWidget(self.chk_skip_non_narrative, 6, 1, 1, 3)
+
+        cfg_grid.addWidget(QLabel("Salvar livros em:"), 7, 0)
         out_row = QHBoxLayout()
         self.output_dir_edit = QLineEdit(DEFAULT_OUTPUT_DIR)
         self.output_dir_edit.editingFinished.connect(self._persist_output_dir)
@@ -1460,7 +1512,7 @@ class MainWindow(QMainWindow):
         out_row.addWidget(self.output_dir_edit, 1)
         out_row.addWidget(self.btn_pick_dir)
         out_row.addWidget(self.btn_open_dir)
-        cfg_grid.addLayout(out_row, 5, 1, 1, 3)
+        cfg_grid.addLayout(out_row, 7, 1, 1, 3)
 
         btn_start_row = QHBoxLayout()
         self.btn_start = QPushButton("Iniciar Tradução")
@@ -1471,7 +1523,7 @@ class MainWindow(QMainWindow):
         btn_start_row.addWidget(self.btn_start)
         btn_start_row.addWidget(self.btn_preview)
         btn_start_row.addStretch(1)
-        cfg_grid.addLayout(btn_start_row, 6, 0, 1, 4)
+        cfg_grid.addLayout(btn_start_row, 8, 0, 1, 4)
 
         root_layout.addWidget(cfg_group)
 
@@ -1692,18 +1744,11 @@ class MainWindow(QMainWindow):
         self._reader_chapters = chapters
         cur_row = self.reader_chapter_list.currentRow()
 
-        icon_map = {
-            "done": "🟢",
-            "translating": "🟡",
-            "pending": "⚪",
-            "queued": "⚪",
-            "failed": "🔴",
-            "skipped": "⏭",
-        }
-        new_labels = [
-            f"{icon_map.get(ch['status'], '⚪')} Cap {ch['chapter'] + 1} — {ch['title']} ({ch['done_segments']}/{ch['total_segments']})"
-            for ch in chapters
-        ]
+        new_labels = []
+        for ch in chapters:
+            icon = section_icon(ch.get("section_type", ""), ch["status"])
+            ch_title = (ch.get("title") or "").strip() or f"Cap {ch['chapter'] + 1}"
+            new_labels.append(f"{icon} {ch_title} ({ch['done_segments']}/{ch['total_segments']})")
         existing_labels = [
             self.reader_chapter_list.item(i).text()
             for i in range(self.reader_chapter_list.count())
@@ -1763,10 +1808,10 @@ class MainWindow(QMainWindow):
             self.reader_browser.setHtml("".join(html_parts))
         else:
             self._loading_reader = True
+            self.reader_table.setUpdatesEnabled(False)
             try:
-                self.reader_table.setRowCount(0)
+                self.reader_table.setRowCount(len(segments))
                 for r, s in enumerate(segments):
-                    self.reader_table.insertRow(r)
                     src_item = QTableWidgetItem(s["source_text"])
                     src_item.setFlags(src_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
 
@@ -1789,6 +1834,7 @@ class MainWindow(QMainWindow):
                     self.reader_table.setItem(r, 1, dst_item)
                     self.reader_table.setItem(r, 2, st_item)
             finally:
+                self.reader_table.setUpdatesEnabled(True)
                 self._loading_reader = False
 
     def _on_reader_cell_changed(self, row: int, col: int) -> None:
@@ -1834,6 +1880,8 @@ class MainWindow(QMainWindow):
         if not self.selected_input_path or not os.path.exists(self.selected_input_path):
             QMessageBox.warning(self, "Aviso", "Nenhum livro selecionado.")
             return
+        if self._partial_worker and self._partial_worker.isRunning():
+            return
 
         out_dir = self._persist_output_dir()
         base = os.path.basename(self.selected_input_path)
@@ -1843,21 +1891,20 @@ class MainWindow(QMainWindow):
         out_ext = ext if ext not in (".mobi", ".azw3") else f".{mobi_fmt}"
         partial_output = os.path.join(out_dir, f"{stem}_parcial{out_ext}")
 
-        self._on_log_queued(f"[Parcial] Exportando arquivo parcial de: {base}...")
-        QApplication.processEvents()
-
         try:
             engine = self.engine_combo.currentData()
-            provider_profile = self.provider_combo.currentData() if engine in ("openai_compat", "hybrid") else None
+            provider_profile = self._effective_provider_profile(engine)
+            ol_url = self._get_local_url("ollama_local", OllamaTranslator.DEFAULT_URL)
+            lm_url = self._get_local_url("lmstudio_local", LMStudioTranslator.DEFAULT_URL)
             model_name = self.model_combo.currentText().strip()
 
             base_translator = build_translator(
                 engine=engine,
                 source_lang=self.source_combo.currentData(),
                 target_lang=self.target_combo.currentData(),
-                ollama_url=self.ollama_url_edit.text().strip() or OllamaTranslator.DEFAULT_URL,
+                ollama_url=ol_url,
                 ollama_model=model_name or "qwen2.5:7b",
-                lmstudio_url=self.lmstudio_url_edit.text().strip() or LMStudioTranslator.DEFAULT_URL,
+                lmstudio_url=lm_url,
                 lmstudio_model=model_name or "local-model",
                 glossary=getattr(self, "_active_glossary", ""),
                 cache=self.cache,
@@ -1865,24 +1912,45 @@ class MainWindow(QMainWindow):
                 editorial_ptbr=self.editorial_chk.isChecked(),
                 use_context=self.context_chk.isChecked(),
             )
+        except Exception as exc:
+            self._on_log_queued(f"[Parcial] Erro ao preparar exportação: {exc}")
+            QMessageBox.critical(self, "Erro na Exportação Parcial", str(exc))
+            return
 
-            res_path = export_partial(
-                input_path=self.selected_input_path,
-                output_path=partial_output,
-                base_translator=base_translator,
-                cache=self.cache,
-                bilingual=self.bilingual_check.isChecked(),
-                mobi_output_format=mobi_fmt,
-            )
+        self.btn_export_partial.setEnabled(False)
+        self.btn_export_partial.setText("Exportando Parcial...")
+        self._on_log_queued(f"[Parcial] Exportando arquivo parcial em segundo plano: {base}...")
+
+        self._partial_worker = PartialExportWorker(
+            input_path=self.selected_input_path,
+            output_path=partial_output,
+            base_translator=base_translator,
+            cache=self.cache,
+            bilingual=self.bilingual_check.isChecked(),
+            mobi_output_format=mobi_fmt,
+            chapter_range=self._selected_chapter_range(),
+            skip_non_narrative=self.chk_skip_non_narrative.isChecked(),
+        )
+
+        def _on_ok(res_path: str) -> None:
+            self.btn_export_partial.setEnabled(True)
+            self.btn_export_partial.setText("Gerar Arquivo Parcial Agora")
             self._on_log_queued(f"[Parcial] Arquivo parcial gerado com sucesso: {res_path}")
             QMessageBox.information(
                 self,
                 "Arquivo Parcial Gerado",
                 f"O arquivo parcial com todo o conteúdo traduzido até o momento foi salvo em:\n\n{res_path}\n\nA tradução principal continuou em andamento sem qualquer pausa!",
             )
-        except Exception as exc:
-            self._on_log_queued(f"[Parcial] Erro ao exportar arquivo parcial: {exc}")
-            QMessageBox.critical(self, "Erro na Exportação Parcial", str(exc))
+
+        def _on_err(err: str) -> None:
+            self.btn_export_partial.setEnabled(True)
+            self.btn_export_partial.setText("Gerar Arquivo Parcial Agora")
+            self._on_log_queued(f"[Parcial] Erro ao exportar arquivo parcial: {err}")
+            QMessageBox.critical(self, "Erro na Exportação Parcial", err)
+
+        self._partial_worker.export_ok.connect(_on_ok)
+        self._partial_worker.export_failed.connect(_on_err)
+        self._partial_worker.start()
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         self.drop_zone.dragEnterEvent(event)
@@ -1895,6 +1963,7 @@ class MainWindow(QMainWindow):
         self.output_dir_edit.setText(cfg.get("output_dir") or DEFAULT_OUTPUT_DIR)
         self.editorial_chk.setChecked(bool(cfg.get("editorial_ptbr", False)))
         self.context_chk.setChecked(bool(cfg.get("use_context", True)))
+        self.chk_skip_non_narrative.setChecked(bool(cfg.get("skip_non_narrative", True)))
 
     def _persist_output_dir(self) -> str:
         raw = self.output_dir_edit.text().strip() or DEFAULT_OUTPUT_DIR
@@ -1935,9 +2004,43 @@ class MainWindow(QMainWindow):
             self._set_input_file(chosen)
 
     def _on_range_toggled(self, checked: bool) -> None:
-        self.spin_range_start.setEnabled(checked)
+        self.combo_range_start.setEnabled(checked)
         self.lbl_range_to.setEnabled(checked)
-        self.spin_range_end.setEnabled(checked)
+        self.combo_range_end.setEnabled(checked)
+
+    def _on_skip_non_narrative_toggled(self, checked: bool) -> None:
+        save_settings({"skip_non_narrative": checked})
+        self._populate_range_combos()
+
+    def _selected_chapter_range(self) -> Optional[tuple[int, int]]:
+        if not self.radio_range_book.isChecked() or self.combo_range_start.count() == 0:
+            return None
+        st_val = self.combo_range_start.currentData()
+        en_val = self.combo_range_end.currentData()
+        if st_val is None or en_val is None:
+            return None
+        s_i, e_i = int(st_val), int(en_val)
+        return (min(s_i, e_i), max(s_i, e_i))
+
+    def _populate_range_combos(self) -> None:
+        self.combo_range_start.clear()
+        self.combo_range_end.clear()
+        units = self._book_units
+        if not units:
+            return
+        skip_nn = self.chk_skip_non_narrative.isChecked()
+        filtered = [u for u in units if u.get("is_narrative", True)] if skip_nn else units
+        display_units = filtered if filtered else units
+        for u in display_units:
+            icon = u.get("icon") or ""
+            label = u.get("display_label") or u.get("title") or f"Unidade {u['index'] + 1}"
+            text = f"{icon} {label}".strip() if icon and icon not in ("⚪", "🟢") else label
+            one_based = u["index"] + 1
+            self.combo_range_start.addItem(text, one_based)
+            self.combo_range_end.addItem(text, one_based)
+        if display_units:
+            self.combo_range_start.setCurrentIndex(0)
+            self.combo_range_end.setCurrentIndex(len(display_units) - 1)
 
     def _set_input_file(self, path: str) -> None:
         if not os.path.exists(path):
@@ -1952,29 +2055,44 @@ class MainWindow(QMainWindow):
         self.lbl_selected_file.setText(
             f"Selecionado: {os.path.basename(self.selected_input_path)} ({mb:.2f} MB)"
         )
+        self._book_units = []
         try:
             units = list_book_units(self.selected_input_path)
             if units:
-                total = len(units)
-                self.spin_range_start.setRange(1, total)
-                self.spin_range_end.setRange(1, total)
-                self.spin_range_start.setValue(1)
-                self.spin_range_end.setValue(total)
-                self.lbl_units_info.setText(f"(Total detectado: {total} unidades)")
+                self._book_units = units
+                self._populate_range_combos()
+                narrative_cnt = sum(1 for u in units if u.get("is_narrative", True))
+                non_narrative_cnt = len(units) - narrative_cnt
+                if non_narrative_cnt > 0:
+                    self.lbl_units_info.setText(
+                        f"({len(units)} seções: {narrative_cnt} narrativos, {non_narrative_cnt} pré/pós-textuais)"
+                    )
+                else:
+                    self.lbl_units_info.setText(f"(Total detectado: {len(units)} unidades)")
             else:
+                self._populate_range_combos()
                 self.lbl_units_info.setText("(Contagem disponível após iniciar)")
         except Exception:
             self.lbl_units_info.setText("")
         if hasattr(self, "tabs") and self.tabs.currentIndex() == 1:
             self._refresh_reader()
 
+    def _get_local_url(self, profile_id: str, default_url: str) -> str:
+        prof = get_profile_by_id(profile_id)
+        if prof and prof.base_url:
+            url = prof.base_url.strip().rstrip("/")
+            if is_ollama_profile(prof) and url.endswith("/v1"):
+                url = url[:-3]
+            return url
+        return default_url
+
     def refresh_status(self) -> None:
         if self.status_worker and self.status_worker.isRunning():
             return
         self.btn_refresh.setEnabled(False)
         self.status_worker = StatusWorker(
-            self.ollama_url_edit.text().strip() or OllamaTranslator.DEFAULT_URL,
-            self.lmstudio_url_edit.text().strip() or LMStudioTranslator.DEFAULT_URL,
+            self._get_local_url("ollama_local", OllamaTranslator.DEFAULT_URL),
+            self._get_local_url("lmstudio_local", LMStudioTranslator.DEFAULT_URL),
             self.cache,
         )
         self.status_worker.status_ready.connect(self._on_status_ready)
@@ -1987,41 +2105,20 @@ class MainWindow(QMainWindow):
         self.ollama_models = ol.get("models", [])
         self.lmstudio_models = lm.get("models", [])
 
-        if ol["online"]:
-            cnt = len(self.ollama_models)
-            self.lbl_ollama_badge.setText(f"● Ollama Online ({cnt} modelo{'s' if cnt != 1 else ''})")
-            self.lbl_ollama_badge.setStyleSheet(
+        servers = data.get("servers", [])
+        if servers:
+            parts = []
+            for s in servers:
+                cnt = len(s.get("models") or [])
+                parts.append(f"{s['name']} ({cnt})" if cnt else s["name"])
+            self.lbl_local_ai_badge.setText("● IA Local: " + " • ".join(parts))
+            self.lbl_local_ai_badge.setStyleSheet(
                 "background:#162032; border:1px solid #22c55e; border-radius:12px; padding:4px 10px; color:#86efac;"
             )
         else:
-            self.lbl_ollama_badge.setText("● Ollama Offline")
-            self.lbl_ollama_badge.setStyleSheet(
-                "background:#162032; border:1px solid #ef4444; border-radius:12px; padding:4px 10px; color:#fca5a5;"
-            )
-
-        if lm["online"]:
-            cnt = len(self.lmstudio_models)
-            self.lbl_lmstudio_badge.setText(f"● LM Studio Online ({cnt} modelo{'s' if cnt != 1 else ''})")
-            self.lbl_lmstudio_badge.setStyleSheet(
-                "background:#162032; border:1px solid #22c55e; border-radius:12px; padding:4px 10px; color:#86efac;"
-            )
-        else:
-            self.lbl_lmstudio_badge.setText("● LM Studio Offline")
-            self.lbl_lmstudio_badge.setStyleSheet(
-                "background:#162032; border:1px solid #ef4444; border-radius:12px; padding:4px 10px; color:#fca5a5;"
-            )
-
-        discovered = data.get("discovered_ports", [])
-        if discovered:
-            ports_str = ", ".join(f":{p}" for p in discovered)
-            self.lbl_discovered_badge.setText(f"● APIs Locais ({ports_str})")
-            self.lbl_discovered_badge.setStyleSheet(
-                "background:#162032; border:1px solid #22c55e; border-radius:12px; padding:4px 10px; color:#86efac;"
-            )
-        else:
-            self.lbl_discovered_badge.setText("● APIs Locais: Nenhuma")
-            self.lbl_discovered_badge.setStyleSheet(
-                "background:#162032; border:1px solid #334155; border-radius:12px; padding:4px 10px; color:#64748b;"
+            self.lbl_local_ai_badge.setText("● IA Local: Offline")
+            self.lbl_local_ai_badge.setStyleSheet(
+                "background:#162032; border:1px solid #64748b; border-radius:12px; padding:4px 10px; color:#94a3b8;"
             )
 
         if data["calibre_found"]:
@@ -2036,20 +2133,27 @@ class MainWindow(QMainWindow):
             )
 
         self.lbl_cache_badge.setText(f"Cache: {data['cache_segments']} segmentos")
-        self._populate_model_combo()
+        if self.engine_combo.currentData() == "local_llm":
+            self._populate_model_combo()
 
     def _populate_model_combo(self) -> None:
-        eng = self.engine_combo.currentData()
+        prof = self.provider_combo.currentData()
         prev = self.model_combo.currentText().strip()
         self.model_combo.clear()
-        if eng == "ollama":
-            models = self.ollama_models or ["gemma3:4b", "qwen2.5:7b"]
+        if isinstance(prof, ProviderProfile):
+            if is_ollama_profile(prof):
+                models = self.ollama_models or ([prof.model] if prof.model else ["qwen2.5:7b", "gemma3:4b"])
+            elif prof.id == "lmstudio_local":
+                models = self.lmstudio_models or ([prof.model] if prof.model else ["local-model"])
+            else:
+                models = get_profile_models(prof) or ([prof.model] if prof.model else ["default"])
+            if prof.model and prof.model not in models:
+                models = [prof.model, *models]
             self.model_combo.addItems(models)
-        elif eng == "lmstudio":
-            models = self.lmstudio_models or ["local-model"]
-            self.model_combo.addItems(models)
-        if prev and self.model_combo.findText(prev) >= 0:
-            self.model_combo.setCurrentText(prev)
+            if prev and self.model_combo.findText(prev) >= 0:
+                self.model_combo.setCurrentText(prev)
+            elif prof.model:
+                self.model_combo.setCurrentText(prof.model)
 
     def _open_provider_dialog(self) -> None:
         dlg = ProviderConfigDialog(self)
@@ -2057,42 +2161,80 @@ class MainWindow(QMainWindow):
             self._refresh_provider_combo()
 
     def _refresh_provider_combo(self) -> None:
+        eng = self.engine_combo.currentData()
         prev_id = self.provider_combo.currentData().id if self.provider_combo.currentData() else None
-        self.provider_combo.clear()
-        profiles = load_profiles()
-        for p in profiles:
-            self.provider_combo.addItem(f"{p.name} ({p.model})", p)
-        if prev_id:
-            for idx in range(self.provider_combo.count()):
-                p = self.provider_combo.itemData(idx)
-                if p and p.id == prev_id:
-                    self.provider_combo.setCurrentIndex(idx)
-                    break
+        self.provider_combo.blockSignals(True)
+        try:
+            self.provider_combo.clear()
+            profiles = load_profiles()
+            if eng == "local_llm":
+                filtered = [p for p in profiles if is_local_profile(p)] or profiles
+            elif eng == "openai_compat":
+                filtered = [p for p in profiles if not is_local_profile(p)] or profiles
+            else:
+                filtered = profiles
+            for p in filtered:
+                self.provider_combo.addItem(f"{p.name} ({p.model})", p)
+            if prev_id:
+                for idx in range(self.provider_combo.count()):
+                    p = self.provider_combo.itemData(idx)
+                    if p and p.id == prev_id:
+                        self.provider_combo.setCurrentIndex(idx)
+                        break
+        finally:
+            self.provider_combo.blockSignals(False)
+        if eng == "local_llm":
+            self._populate_model_combo()
+
+    def _on_provider_changed(self) -> None:
+        if self.engine_combo.currentData() == "local_llm":
+            self._populate_model_combo()
 
     def _on_engine_changed(self) -> None:
         eng = self.engine_combo.currentData()
-        is_openai = eng in ("openai_compat", "hybrid")
-        is_local_llm = eng in ("ollama", "lmstudio")
+        is_profile_engine = eng in ("openai_compat", "local_llm", "hybrid")
+        is_local = eng == "local_llm"
 
-        self.lbl_model.setVisible(is_local_llm)
-        self.model_combo.setVisible(is_local_llm)
-        self.lbl_provider.setVisible(is_openai)
-        self.provider_widget.setVisible(is_openai)
+        self.lbl_provider.setVisible(is_profile_engine)
+        self.provider_widget.setVisible(is_profile_engine)
+        self.lbl_model.setVisible(is_local)
+        self.local_model_widget.setVisible(is_local)
+
         if eng == "hybrid":
             self.lbl_provider.setText("Revisor IA:")
+        elif eng == "local_llm":
+            self.lbl_provider.setText("Servidor Local:")
         else:
             self.lbl_provider.setText("Perfil:")
 
-        # Glossário disponível para todos os motores (inclusive Google via T1.4)
         self.lbl_glossary.setVisible(True)
         self.glossary_edit.setVisible(True)
         if hasattr(self, "btn_manage_glossary"):
             self.btn_manage_glossary.setVisible(True)
 
-        if is_local_llm:
-            self._populate_model_combo()
-        elif is_openai:
+        if is_profile_engine:
             self._refresh_provider_combo()
+
+    def _effective_provider_profile(self, engine: str) -> Optional[ProviderProfile]:
+        if engine not in ("openai_compat", "local_llm", "hybrid"):
+            return None
+        prof = self.provider_combo.currentData()
+        if not isinstance(prof, ProviderProfile):
+            return None
+        if engine == "local_llm":
+            chosen_model = self.model_combo.currentText().strip()
+            if chosen_model and chosen_model != prof.model:
+                return replace(prof, model=chosen_model)
+        return prof
+
+    def _get_preferred_ai_profile(self) -> Optional[ProviderProfile]:
+        prof = self._effective_provider_profile(self.engine_combo.currentData())
+        if prof is not None:
+            return prof
+        profiles = load_profiles()
+        if not profiles:
+            return None
+        return next((p for p in profiles if not is_local_profile(p)), profiles[0])
 
     def _clear_cache(self) -> None:
         reply = QMessageBox.question(
@@ -2108,7 +2250,7 @@ class MainWindow(QMainWindow):
         if self.pull_worker and self.pull_worker.isRunning():
             return
         model_name = self.pull_combo.currentData()
-        base_url = self.ollama_url_edit.text().strip() or OllamaTranslator.DEFAULT_URL
+        base_url = self._get_local_url("ollama_local", OllamaTranslator.DEFAULT_URL)
         self.btn_pull.setEnabled(False)
         self.lbl_pull_status.setText(f"Iniciando download de {model_name}...")
         self.pull_worker = OllamaPullWorker(base_url, model_name)
@@ -2132,10 +2274,28 @@ class MainWindow(QMainWindow):
             return
         try:
             book_hash = self._get_selected_file_hash()
-            dlg = BookGlossaryDialog(self.selected_input_path, book_hash, self)
+            dlg = BookGlossaryDialog(
+                self.selected_input_path,
+                book_hash,
+                self,
+                active_profile=self._get_preferred_ai_profile(),
+            )
             if dlg.exec() == QDialog.DialogCode.Accepted:
                 g = load_book_glossary(book_hash)
+                self._active_glossary = g
                 self.lbl_units_info.setText(f"Glossário do livro atualizado ({len(g.entries)} termos).")
+                if (
+                    self.job_store.get_latest_job(book_hash)
+                    and not (self.trans_worker and self.trans_worker.isRunning())
+                ):
+                    reply = QMessageBox.question(
+                        self,
+                        "Retraduzir capítulos afetados?",
+                        "Glossário salvo! O cache inteligente preservou todos os trechos que não usam os termos alterados.\n\n"
+                        "Deseja retraduzir os trechos afetados agora?",
+                    )
+                    if reply == QMessageBox.StandardButton.Yes:
+                        self._start_translation()
         except Exception as exc:
             self._on_log_queued(f"[Glossário] Erro ao abrir painel: {exc}")
             QMessageBox.critical(self, "Erro no Glossário", f"Não foi possível abrir os termos do livro:\n\n{exc}")
@@ -2163,8 +2323,10 @@ class MainWindow(QMainWindow):
             return
 
         engine = self.engine_combo.currentData()
-        provider_profile = self.provider_combo.currentData() if engine in ("openai_compat", "hybrid") else None
+        provider_profile = self._effective_provider_profile(engine)
         model_name = self.model_combo.currentText().strip()
+        ol_url = self._get_local_url("ollama_local", OllamaTranslator.DEFAULT_URL)
+        lm_url = self._get_local_url("lmstudio_local", LMStudioTranslator.DEFAULT_URL)
 
         try:
             book_hash = self._get_selected_file_hash()
@@ -2178,9 +2340,9 @@ class MainWindow(QMainWindow):
                 engine=engine,
                 source_lang=self.source_combo.currentData(),
                 target_lang=self.target_combo.currentData(),
-                ollama_url=self.ollama_url_edit.text().strip() or OllamaTranslator.DEFAULT_URL,
+                ollama_url=ol_url,
                 ollama_model=model_name or "qwen2.5:7b",
-                lmstudio_url=self.lmstudio_url_edit.text().strip() or LMStudioTranslator.DEFAULT_URL,
+                lmstudio_url=lm_url,
                 lmstudio_model=model_name or "local-model",
                 glossary=active_glossary,
                 cache=self.cache,
@@ -2222,13 +2384,12 @@ class MainWindow(QMainWindow):
 
         try:
             engine = self.engine_combo.currentData()
-            ollama_url = self.ollama_url_edit.text().strip() or OllamaTranslator.DEFAULT_URL
-            lmstudio_url = self.lmstudio_url_edit.text().strip() or LMStudioTranslator.DEFAULT_URL
+            ollama_url = self._get_local_url("ollama_local", OllamaTranslator.DEFAULT_URL)
+            lmstudio_url = self._get_local_url("lmstudio_local", LMStudioTranslator.DEFAULT_URL)
             model_name = self.model_combo.currentText().strip()
-            provider_profile = None
+            provider_profile = self._effective_provider_profile(engine)
 
             if engine in ("openai_compat", "hybrid"):
-                provider_profile = self.provider_combo.currentData()
                 if not provider_profile:
                     QMessageBox.warning(
                         self,
@@ -2236,36 +2397,45 @@ class MainWindow(QMainWindow):
                         "Selecione ou crie um perfil de provedor em 'Editar Perfis...'.",
                     )
                     return
-            elif engine == "ollama":
-                if not model_name:
-                    QMessageBox.warning(self, "Modelo necessário", "Informe ou baixe um modelo no Ollama.")
-                    return
-                if not OllamaTranslator.check_status(ollama_url)["online"]:
+            elif engine == "local_llm":
+                if not provider_profile:
                     QMessageBox.warning(
                         self,
-                        "Ollama Offline",
-                        f"Ollama não está acessível em {ollama_url}. Inicie o Ollama ou escolha Google Translate.",
+                        "Servidor local necessário",
+                        "Selecione ou crie um servidor local em 'Editar Perfis...'.",
                     )
                     return
-            elif engine == "lmstudio":
-                st = LMStudioTranslator.check_status(lmstudio_url)
-                if not st["online"]:
-                    QMessageBox.warning(
-                        self,
-                        "LM Studio Offline",
-                        f"LM Studio não está acessível em {lmstudio_url}. Ative o Local Server ou escolha outro motor.",
+                if is_ollama_profile(provider_profile):
+                    ol_base = (provider_profile.base_url or ollama_url).strip().rstrip("/")
+                    if ol_base.endswith("/v1"):
+                        ol_base = ol_base[:-3]
+                    st = OllamaTranslator.check_status(ol_base)
+                    if not st["online"]:
+                        QMessageBox.warning(
+                            self,
+                            "Ollama Offline",
+                            f"Ollama não está acessível em {ol_base}. Inicie o Ollama ou escolha outro motor.",
+                        )
+                        return
+                    if not provider_profile.model and st.get("models"):
+                        provider_profile = replace(provider_profile, model=st["models"][0])
+                else:
+                    st = OpenAICompatibleTranslator.check_status(
+                        provider_profile.base_url,
+                        provider_profile.get_api_key(),
                     )
-                    return
-                if not model_name:
-                    model_name = st["models"][0] if st["models"] else "local-model"
+                    if not st["online"]:
+                        QMessageBox.warning(
+                            self,
+                            "Servidor Local Offline",
+                            f"{provider_profile.name} não está acessível em {st['url']}. Inicie o servidor local ou escolha outro motor.",
+                        )
+                        return
+                    if not provider_profile.model and st.get("models"):
+                        provider_profile = replace(provider_profile, model=st["models"][0])
 
-            chapter_range = None
-            if self.radio_range_book.isChecked():
-                st_val = self.spin_range_start.value()
-                en_val = self.spin_range_end.value()
-                if st_val > en_val:
-                    st_val, en_val = en_val, st_val
-                chapter_range = (st_val, en_val)
+            chapter_range = self._selected_chapter_range()
+            skip_non_narrative = self.chk_skip_non_narrative.isChecked()
 
             out_dir = self._persist_output_dir()
             base = os.path.basename(self.selected_input_path)
@@ -2286,12 +2456,13 @@ class MainWindow(QMainWindow):
             settings = {
                 "engine": engine,
                 "ollama_url": ollama_url,
-                "ollama_model": model_name,
+                "ollama_model": (provider_profile.model if provider_profile else model_name) or "qwen2.5:7b",
                 "lmstudio_url": lmstudio_url,
-                "lmstudio_model": model_name or "local-model",
+                "lmstudio_model": (provider_profile.model if provider_profile else model_name) or "local-model",
                 "provider_profile": provider_profile,
                 "editorial_ptbr": self.editorial_chk.isChecked(),
                 "use_context": self.context_chk.isChecked(),
+                "skip_non_narrative": skip_non_narrative,
                 "source_lang": self.source_combo.currentData(),
                 "target_lang": self.target_combo.currentData(),
                 "mobi_output_format": mobi_fmt,
@@ -2368,13 +2539,13 @@ class MainWindow(QMainWindow):
         self.btn_save_as.show()
         self.refresh_status()
 
-        # QA check over completed translation
+        # QA check over actually translated ("done") chapters only
         try:
             book_hash = self._get_selected_file_hash()
             latest_job = self.job_store.get_latest_job(book_hash)
             if latest_job:
                 job_id = latest_job["job_id"]
-                segments = self.job_store.get_all_segments(job_id)
+                segments = self.job_store.get_segments_by_status(job_id, ("done",))
                 if segments:
                     keys = [s["cache_key"] for s in segments]
                     cached = self.cache.get_many(keys)

@@ -1218,6 +1218,11 @@ class BookTranslatorTests(unittest.TestCase):
             win = MainWindow()
             try:
                 win._set_input_file(sample_epub)
+                idx_local = win.engine_combo.findData("local_llm")
+                self.assertGreaterEqual(idx_local, 0)
+                win.engine_combo.setCurrentIndex(idx_local)
+                self.assertEqual(win.provider_combo.count() >= 1, True)
+
                 idx = win.engine_combo.findData("google")
                 win.engine_combo.setCurrentIndex(idx)
                 win._start_translation()
@@ -1352,6 +1357,9 @@ class BookTranslatorTests(unittest.TestCase):
 
     def test_openai_reasoning_effort_and_400_fallback(self) -> None:
         """Sends reasoning_effort='none' when set and cleanly strips it forever after HTTP 400."""
+        import translator_engine
+
+        translator_engine._UNSUPPORTED_REASONING_MODELS.discard(("https://api.example.com/v1", "gemini-2.5-flash"))
         tr = OpenAICompatibleTranslator(
             base_url="https://api.example.com/v1",
             model="gemini-2.5-flash",
@@ -1542,6 +1550,234 @@ class BookTranslatorTests(unittest.TestCase):
         self.assertIn("PT(Alpha line.)", captured_user_prompts[2])
         self.assertIn("PT(Beta line.)", captured_user_prompts[2])
         self.assertNotIn("(ainda não traduzido)", captured_user_prompts[2])
+
+    def test_multiline_compact_and_partial_recovery(self) -> None:
+        """_parse_compact_response handles multiline values and partial recovery re-translates only missing indices."""
+        from translator_engine import _parse_compact_response
+
+        raw = "[[0]]\nPrimeira linha\ncontinua\n[[1]] Segunda\n[[2]] Terceira"
+        parsed = _parse_compact_response(raw, 3)
+        self.assertEqual(parsed, {0: "Primeira linha\ncontinua", 1: "Segunda", 2: "Terceira"})
+
+        tr = OpenAICompatibleTranslator(
+            base_url="https://api.partial-test.example/v1",
+            model="fast",
+            compact_format=True,
+            max_batch_items=10,
+            cache=self.cache,
+        )
+        seen_prompts = []
+
+        def fake_post(url, headers=None, json=None, timeout=None, **_kw):
+            u = json["messages"][1]["content"]
+            seen_prompts.append(u)
+            if len(seen_prompts) == 1:
+                # Miss index 3 out of 4
+                content = "[[0]] Zero\n[[1]] Um\n[[2]] Dois"
+            else:
+                # Expect single recovery for Segment three only!
+                content = "Três"
+
+            class _Resp:
+                status_code = 200
+                def raise_for_status(self): pass
+                def json(self):
+                    return {"choices": [{"message": {"content": content}}]}
+            return _Resp()
+
+        with patch("requests.post", side_effect=fake_post):
+            out = tr.translate_batch(["Zero.", "One.", "Two.", "Three."])
+
+        self.assertEqual(out, ["Zero", "Um", "Dois", "Três"])
+        self.assertEqual(len(seen_prompts), 2)
+        self.assertEqual(seen_prompts[1].strip(), "Three.")
+
+    def test_reasoning_effort_unsupported_cached_globally(self) -> None:
+        """After one instance hits HTTP 400 on reasoning_effort, a new instance omits it on first call."""
+        import translator_engine
+
+        key = ("https://api.global-reason.example/v1", "test-lite")
+        translator_engine._UNSUPPORTED_REASONING_MODELS.discard(key)
+
+        sent_payloads = []
+
+        def fake_post(url, headers=None, json=None, timeout=None, **_kw):
+            sent_payloads.append(dict(json))
+            if len(sent_payloads) == 1:
+                class _R400:
+                    status_code = 400
+                    text = "reasoning_effort invalid"
+                    def raise_for_status(self): pass
+                return _R400()
+            import re as _re
+            ids = _re.findall(r"\[\[(\d+)\]\][ \t]*([^\n\r]*)", json["messages"][1]["content"])
+            out_txt = "\n".join(f"[[{i}]] OK {t}" for i, t in ids)
+
+            class _R200:
+                status_code = 200
+                def raise_for_status(self): pass
+                def json(self):
+                    return {"choices": [{"message": {"content": out_txt}}]}
+            return _R200()
+
+        tr1 = OpenAICompatibleTranslator(
+            base_url=key[0], model=key[1], reasoning_effort="none", compact_format=True, cache=self.cache
+        )
+        tr2 = OpenAICompatibleTranslator(
+            base_url=key[0], model=key[1], reasoning_effort="none", compact_format=True, cache=self.cache
+        )
+        with patch("requests.post", side_effect=fake_post):
+            self.assertEqual(tr1.translate_batch(["One line."]), ["OK One line."])
+            self.assertEqual(tr2.translate_batch(["Another line."]), ["OK Another line."])
+
+        self.assertIn("reasoning_effort", sent_payloads[0])
+        self.assertNotIn("reasoning_effort", sent_payloads[1])
+        self.assertNotIn("reasoning_effort", sent_payloads[2])
+
+    def test_should_cache_short_proper_names(self) -> None:
+        """Short identical proper names/onomatopoeia cache while long untranslated sentences do not."""
+        from translator_engine import _should_cache
+
+        self.assertTrue(_should_cache("“Helian Wumeng.”", "“Helian Wumeng.”"))
+        self.assertTrue(_should_cache("“Clang… clang… clang…”", "“Clang… clang… clang…”"))
+        self.assertFalse(
+            _should_cache(
+                "This long English sentence was not translated because of rate limit.",
+                "This long English sentence was not translated because of rate limit.",
+            )
+        )
+
+    def test_job_store_get_segments_by_status_excludes_skipped(self) -> None:
+        """JobStore.get_segments_by_status returns only segments whose chapter has matching status."""
+        js = JobStore(self.cache.db_path)
+        jid = js.create_or_resume_job("bhash_qa", "in.epub", "out.epub", "mock", "m", "en", "pt", 3)
+        js.init_units_batch(
+            jid,
+            [
+                (0, "[Capa]", "chapter", ["Cover"], ["kc"], "cover"),
+                (1, "Cap. 1", "chapter", ["P1", "P2"], ["k1", "k2"], "chapter"),
+                (2, "Cap. 2", "chapter", ["P3"], ["k3"], "chapter"),
+            ],
+        )
+        js.set_chapter_status(jid, 0, "skipped", 0)
+        js.set_chapter_status(jid, 1, "done", 2)
+        js.set_chapter_status(jid, 2, "skipped", 0)
+
+        chaps = js.get_chapters(jid)
+        self.assertEqual(chaps[0]["section_type"], "cover")
+        done_segs = js.get_segments_by_status(jid, ("done",))
+        self.assertEqual([s["cache_key"] for s in done_segs], ["k1", "k2"])
+
+    def test_section_classifier_and_skip_non_narrative(self) -> None:
+        """Semantic classifier labels front/back matter and skip_non_narrative preserves them untouched."""
+        from epub_processor import list_epub_units, translate_epub
+
+        in_epub = os.path.join(self.tmpdir, "semantic_test.epub")
+        out_epub = os.path.join(self.tmpdir, "semantic_test_out.epub")
+        container_xml = (
+            '<?xml version="1.0"?>'
+            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+            '</container>'
+        )
+        opf_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<package xmlns="http://www.idpf.org/opf" version="3.0" unique-identifier="BookId">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Semantic</dc:title></metadata>'
+            '<manifest>'
+            '<item id="cov" href="cover.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="tp" href="title_page.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="copy" href="copyright.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+            '<item id="pro" href="prologue.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="c12" href="ch012.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="c4" href="ch004.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="app" href="appendix.xhtml" media-type="application/xhtml+xml"/>'
+            '</manifest>'
+            '<spine>'
+            '<itemref idref="cov"/><itemref idref="tp"/><itemref idref="copy"/><itemref idref="nav"/>'
+            '<itemref idref="pro"/><itemref idref="c12"/><itemref idref="c4"/><itemref idref="app"/>'
+            '</spine>'
+            '<guide><reference type="cover" href="cover.xhtml"/></guide>'
+            '</package>'
+        )
+        files = {
+            "OEBPS/cover.xhtml": '<html><body><p>Cover Title</p></body></html>',
+            "OEBPS/title_page.xhtml": '<html><body><h1>Book Title</h1></body></html>',
+            "OEBPS/copyright.xhtml": '<html><body><p>Copyright © 2026 All rights reserved.</p></body></html>',
+            "OEBPS/nav.xhtml": '<html><body><nav epub:type="toc"><a href="ch012.xhtml">Ch 12</a></nav></body></html>',
+            "OEBPS/prologue.xhtml": '<html><body><h1>Prologue: Origins</h1><p>Long ago.</p></body></html>',
+            "OEBPS/ch012.xhtml": '<html><body><h1>Chapter 12: Under Cover</h1><p>Secret mission.</p></body></html>',
+            "OEBPS/ch004.xhtml": '<html><body><h1>Chapter IV: The Trial</h1><p>Trial begins.</p></body></html>',
+            "OEBPS/appendix.xhtml": '<html><body><h1>Appendix: Timeline</h1><p>Year 100.</p></body></html>',
+        }
+        with zipfile.ZipFile(in_epub, "w") as zf:
+            zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+            zf.writestr("META-INF/container.xml", container_xml, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/content.opf", opf_xml, compress_type=zipfile.ZIP_DEFLATED)
+            for name, content in files.items():
+                zf.writestr(name, content, compress_type=zipfile.ZIP_DEFLATED)
+
+        units = list_epub_units(in_epub)
+        self.assertEqual(
+            [u["section_type"] for u in units],
+            ["cover", "titlepage", "copyright", "toc", "prologue", "chapter", "chapter", "appendix"],
+        )
+        self.assertEqual([u["is_narrative"] for u in units], [False, False, False, False, True, True, True, False])
+        self.assertEqual(units[5]["chapter_number"], "12")
+        self.assertEqual(units[6]["chapter_number"], "IV")
+        self.assertEqual(units[5]["display_label"], "Cap. 12 — Under Cover")
+
+        translate_epub(in_epub, out_epub, self.translator, skip_non_narrative=True)
+        with zipfile.ZipFile(out_epub, "r") as zout:
+            cov_out = zout.read("OEBPS/cover.xhtml").decode("utf-8")
+            copy_out = zout.read("OEBPS/copyright.xhtml").decode("utf-8")
+            ch12_out = zout.read("OEBPS/ch012.xhtml").decode("utf-8")
+            pro_out = zout.read("OEBPS/prologue.xhtml").decode("utf-8")
+            app_out = zout.read("OEBPS/appendix.xhtml").decode("utf-8")
+
+        self.assertIn("Cover Title", cov_out)
+        self.assertNotIn("[PT-BR]", cov_out)
+        self.assertIn("All rights reserved", copy_out)
+        self.assertIn("Year 100", app_out)
+        self.assertIn("[PT-BR]", pro_out)
+        self.assertIn("[PT-BR]", ch12_out)
+
+    def test_unified_local_provider_routing(self) -> None:
+        """Unified local_llm engine routes Ollama profiles to OllamaTranslator and LM Studio to OpenAICompatibleTranslator."""
+        ol_prof = ProviderProfile(
+            id="ollama_local",
+            name="Ollama",
+            base_url="http://localhost:11434/v1",
+            model="gemma3:4b",
+            cache_namespace="ollama",
+            workers=1,
+            max_batch_chars=3200,
+            max_batch_items=20,
+            compact_format=True,
+        )
+        lm_prof = ProviderProfile(
+            id="lmstudio_local",
+            name="LM Studio",
+            base_url="http://localhost:1234/v1",
+            model="local-model",
+            cache_namespace="lmstudio",
+            workers=1,
+            max_batch_chars=3200,
+            max_batch_items=20,
+            compact_format=True,
+        )
+
+        tr_ol = build_translator(engine="local_llm", provider_profile=ol_prof, cache=self.cache)
+        self.assertIsInstance(tr_ol, OllamaTranslator)
+        self.assertEqual(tr_ol.base_url, "http://localhost:11434")
+        self.assertEqual(tr_ol.max_batch_items, 20)
+        self.assertTrue(tr_ol.compact_format)
+
+        tr_lm = build_translator(engine="local_llm", provider_profile=lm_prof, cache=self.cache)
+        self.assertIsInstance(tr_lm, OpenAICompatibleTranslator)
+        self.assertEqual(tr_lm.engine_name, "lmstudio")
+        self.assertEqual(tr_lm.max_batch_items, 20)
 
 
 if __name__ == "__main__":
