@@ -24,6 +24,8 @@ DEFAULT_LOG_PATH = get_log_path()
 _LOG_LOCK = threading.Lock()
 _LOG_LISTENERS: list[Callable[[str], None]] = []
 _ORIGINAL_REQUESTS_POST = requests.post
+_REASONING_LOCK = threading.Lock()
+_UNSUPPORTED_REASONING_MODELS: set[tuple[str, str]] = set()
 
 
 def _make_session(pool_size: int = 12) -> requests.Session:
@@ -120,7 +122,10 @@ def _should_cache(core: str, translated_core: str) -> bool:
     dst = (translated_core or "").strip()
     if not dst:
         return False
-    return dst != src or len(src) <= 15
+    if dst != src:
+        return True
+    # Short proper nouns, titles, and sound effects are legitimately identical across languages.
+    return len(src) <= 15 or (len(src) <= 30 and len(src.split()) <= 3)
 
 
 class TranslationCancelled(Exception):
@@ -266,6 +271,67 @@ def _strip_code_fences(text: str) -> str:
         cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*\n?", "", cleaned)
         cleaned = re.sub(r"\n?```\s*$", "", cleaned)
     return cleaned.strip()
+
+
+_COMPACT_LINE_MARKER_RE = re.compile(r"(?:^|[\r\n])[ \t]*\[\[(\d+)\]\][ \t]*")
+_COMPACT_ANY_MARKER_RE = re.compile(r"\[\[(\d+)\]\][ \t]*")
+
+
+def _find_compact_markers(text: str) -> list[re.Match]:
+    """Locate [[N]] markers preferring line starts, falling back to inline occurrences."""
+    matches = list(_COMPACT_LINE_MARKER_RE.finditer(text))
+    if not matches:
+        matches = list(_COMPACT_ANY_MARKER_RE.finditer(text))
+    return matches
+
+
+def _parse_compact_response(raw: str, expected_count: int) -> dict[int, str]:
+    """Parse [[N]] formatted response allowing multiline segments and [[N]]\\nText headers."""
+    clean = _strip_code_fences(raw or "")
+    if not clean or expected_count <= 0:
+        return {}
+    matches = _find_compact_markers(clean)
+    parsed: dict[int, str] = {}
+    for mi, m in enumerate(matches):
+        idx = int(m.group(1))
+        end_pos = matches[mi + 1].start() if mi + 1 < len(matches) else len(clean)
+        val = clean[m.end() : end_pos].strip()
+        if 0 <= idx < expected_count and val and idx not in parsed:
+            parsed[idx] = val
+    return parsed
+
+
+def _finalize_compact_group(
+    engine_name: str,
+    group: list[str],
+    parsed: dict[int, str],
+    translate_compact_fn: Callable[[list[str]], list[str]],
+    translate_single_fn: Callable[[str], str],
+) -> list[str]:
+    """Return full ordered translations from compact output, recovering only missing indices when possible."""
+    missing = [i for i in range(len(group)) if not parsed.get(i)]
+    if not missing:
+        return [parsed[i] for i in range(len(group))]
+
+    _log_event(
+        f"[{engine_name}] Marcadores compactos incompletos ({len(group) - len(missing)}/{len(group)}); "
+        f"recuperando {len(missing)} item(ns)..."
+    )
+    if len(group) == 1:
+        return [translate_single_fn(group[0])]
+
+    if len(parsed) >= max(2, len(group) // 2) and len(missing) < len(group):
+        if len(missing) == 1:
+            recovered = [translate_single_fn(group[missing[0]])]
+        else:
+            recovered = translate_compact_fn([group[i] for i in missing])
+        merged = dict(parsed)
+        for idx, val in zip(missing, recovered):
+            merged[idx] = val
+        return [merged[i] for i in range(len(group))]
+
+    mid = len(group) // 2
+    return translate_compact_fn(group[:mid]) + translate_compact_fn(group[mid:])
 
 
 # lowercase letter (or closing quote/bracket) + sentence punctuation glued to the next sentence.
@@ -441,9 +507,10 @@ class BaseTranslator:
 
         total = len(texts)
         done_count = sum(1 for item in results if item is not None)
-        _log_event(
-            f"[{self.engine_name}] translate_batch: total={total}, cache_hits={done_count}, uncached_unique={len(uncached_cores)}"
-        )
+        if not isinstance(self, CacheOnlyTranslator):
+            _log_event(
+                f"[{self.engine_name}] translate_batch: total={total}, cache_hits={done_count}, uncached_unique={len(uncached_cores)}"
+            )
         if progress_cb:
             progress_cb(done_count, total)
 
@@ -819,31 +886,20 @@ class OllamaTranslator(BaseTranslator):
         parsed: dict[int, str] = {}
         try:
             raw = self._call_chat(system_prompt, user_prompt)
-            clean = _strip_code_fences(raw)
-            for m in re.finditer(r"\[\[(\d+)\]\][ \t]*([^\n\r]*)", clean):
-                idx = int(m.group(1))
-                val = m.group(2).strip()
-                if 0 <= idx < len(group) and idx not in parsed:
-                    parsed[idx] = val
+            parsed = _parse_compact_response(raw, len(group))
         except RuntimeError:
             raise
         except Exception as exc:
             _log_event(f"[{self.engine_name}] Erro no formato compacto: {exc}")
             parsed = {}
 
-        is_valid = len(parsed) == len(group) and all(i in parsed and parsed[i] for i in range(len(group)))
-        if is_valid:
-            return [parsed[i] for i in range(len(group))]
-
-        _log_event(
-            f"[{self.engine_name}] Marcadores compactos incompletos ({len(parsed)}/{len(group)}); dividindo lote..."
+        return _finalize_compact_group(
+            engine_name=self.engine_name,
+            group=group,
+            parsed=parsed,
+            translate_compact_fn=self._translate_group_compact,
+            translate_single_fn=self._translate_single,
         )
-        if len(group) > 1:
-            mid = len(group) // 2
-            left = self._translate_group_compact(group[:mid])
-            right = self._translate_group_compact(group[mid:])
-            return left + right
-        return [self._translate_single(group[0])]
 
     def _translate_group(self, group: list[str]) -> list[str]:
         if getattr(self, "compact_format", False) and not any("[[" in txt for txt in group):
@@ -1052,7 +1108,9 @@ class OpenAICompatibleTranslator(BaseTranslator):
         self.use_context = bool(use_context)
         self.compact_format = bool(compact_format)
         self.reasoning_effort = (reasoning_effort or "").strip().lower()
-        self._reasoning_supported = True
+        self._reasoning_key = (self.base_url.lower(), self.model.lower())
+        with _REASONING_LOCK:
+            self._reasoning_supported = self._reasoning_key not in _UNSUPPORTED_REASONING_MODELS
         self._thread_local = threading.local()
 
     def _get_session(self) -> requests.Session:
@@ -1145,7 +1203,7 @@ class OpenAICompatibleTranslator(BaseTranslator):
         }
         if stream:
             payload["stream"] = True
-        if self.reasoning_effort and self._reasoning_supported:
+        if self.reasoning_effort and self._reasoning_supported and self._reasoning_key not in _UNSUPPORTED_REASONING_MODELS:
             payload["reasoning_effort"] = self.reasoning_effort
         return payload
 
@@ -1180,9 +1238,13 @@ class OpenAICompatibleTranslator(BaseTranslator):
                 if status == 400 and "reasoning_effort" in payload:
                     self._reasoning_supported = False
                     payload.pop("reasoning_effort", None)
-                    _log_event(
-                        f"[{self.engine_name}] Parâmetro 'reasoning_effort' não suportado; repetindo sem ele."
-                    )
+                    with _REASONING_LOCK:
+                        newly_recorded = self._reasoning_key not in _UNSUPPORTED_REASONING_MODELS
+                        _UNSUPPORTED_REASONING_MODELS.add(self._reasoning_key)
+                    if newly_recorded:
+                        _log_event(
+                            f"[{self.engine_name}] Parâmetro 'reasoning_effort' não suportado por {self.model}; desativando para chamadas futuras."
+                        )
                     continue
 
                 if status == 429:
@@ -1305,32 +1367,20 @@ class OpenAICompatibleTranslator(BaseTranslator):
                 )
             else:
                 raw = self._call_chat(system_prompt, user_prompt, cancel_check=cancel_check)
-            clean = _strip_code_fences(raw)
-            matches = list(re.finditer(r"\[\[(\d+)\]\][ \t]*([^\n\r]*)", clean))
-            for m in matches:
-                idx = int(m.group(1))
-                val = m.group(2).strip()
-                if 0 <= idx < len(group) and idx not in parsed:
-                    parsed[idx] = val
+            parsed = _parse_compact_response(raw, len(group))
         except (TranslationCancelled, RuntimeError):
             raise
         except Exception as exc:
             _log_event(f"[{self.engine_name}] Erro no formato compacto: {exc}")
             parsed = {}
 
-        is_valid = len(parsed) == len(group) and all(i in parsed and parsed[i] for i in range(len(group)))
-        if is_valid:
-            return [parsed[i] for i in range(len(group))]
-
-        _log_event(
-            f"[{self.engine_name}] Marcadores compactos incompletos ({len(parsed)}/{len(group)}); dividindo lote..."
+        return _finalize_compact_group(
+            engine_name=self.engine_name,
+            group=group,
+            parsed=parsed,
+            translate_compact_fn=lambda sub: self._translate_group_compact(sub, cancel_check=cancel_check),
+            translate_single_fn=lambda item: self._translate_single(item, cancel_check=cancel_check),
         )
-        if len(group) > 1:
-            mid = len(group) // 2
-            left = self._translate_group_compact(group[:mid], cancel_check=cancel_check)
-            right = self._translate_group_compact(group[mid:], cancel_check=cancel_check)
-            return left + right
-        return [self._translate_single(group[0], cancel_check=cancel_check)]
 
     def _call_chat_stream(
         self,
@@ -1342,21 +1392,38 @@ class OpenAICompatibleTranslator(BaseTranslator):
         payload = self._build_payload(system_prompt, user_prompt, stream=True)
         resp, t0 = self._post_with_retries(payload, cancel_check=cancel_check, stream=True)
 
+        def _emit_from_matches(text: str, matches: list[re.Match], count: int, last_idx: int) -> int:
+            if not on_segment or count <= 0:
+                return last_idx
+            for mi in range(count):
+                seg_idx = int(matches[mi].group(1))
+                if seg_idx > last_idx:
+                    end_pos = matches[mi + 1].start() if mi + 1 < len(matches) else len(text)
+                    on_segment(seg_idx, text[matches[mi].end() : end_pos].strip())
+                    last_idx = seg_idx
+            return last_idx
+
         if not hasattr(resp, "iter_lines"):
             elapsed = max(0.001, time.monotonic() - t0)
             data = resp.json()
             usage = data.get("usage") or {}
             if usage.get("completion_tokens"):
                 self._last_preview_tps = float(usage["completion_tokens"]) / elapsed
-            content = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
+            first_choice = (data.get("choices") or [{}])[0] or {}
+            if first_choice.get("finish_reason") == "length":
+                _log_event(
+                    f"[{self.engine_name}] Aviso: resposta cortada por limite de tokens (finish_reason=length)."
+                )
+            content = first_choice.get("message", {}).get("content", "")
             if on_segment and content:
-                for m in re.finditer(r"\[\[(\d+)\]\][ \t]*([^\n\r]*)", content):
-                    on_segment(int(m.group(1)), m.group(2).strip())
+                m_all = _find_compact_markers(content)
+                _emit_from_matches(content, m_all, len(m_all), -1)
             return content
 
         accumulated = ""
         non_sse_lines: list[str] = []
         saw_sse = False
+        warned_length = False
         last_emitted_idx = -1
 
         try:
@@ -1366,9 +1433,9 @@ class OpenAICompatibleTranslator(BaseTranslator):
                 if not line:
                     continue
                 decoded = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
-                if decoded.startswith("data: "):
+                if decoded.startswith("data:"):
                     saw_sse = True
-                    data_str = decoded[6:].strip()
+                    data_str = decoded[5:].strip()
                     if data_str == "[DONE]":
                         break
                     try:
@@ -1377,17 +1444,21 @@ class OpenAICompatibleTranslator(BaseTranslator):
                         if usage.get("completion_tokens"):
                             elapsed = max(0.001, time.monotonic() - t0)
                             self._last_preview_tps = float(usage["completion_tokens"]) / elapsed
-                        delta = (chunk_json.get("choices") or [{}])[0].get("delta", {}).get("content", "")
+                        first_choice = (chunk_json.get("choices") or [{}])[0] or {}
+                        if not warned_length and first_choice.get("finish_reason") == "length":
+                            warned_length = True
+                            _log_event(
+                                f"[{self.engine_name}] Aviso: resposta streaming cortada por limite de tokens (finish_reason=length)."
+                            )
+                        delta = (first_choice.get("delta") or {}).get("content", "")
                         if delta:
                             accumulated += delta
                             if on_segment:
-                                marker_matches = list(re.finditer(r"\[\[(\d+)\]\][ \t]*([^\n\r]*)", accumulated))
-                                if len(marker_matches) > 1:
-                                    for mi in range(len(marker_matches) - 1):
-                                        seg_idx = int(marker_matches[mi].group(1))
-                                        if seg_idx > last_emitted_idx:
-                                            on_segment(seg_idx, marker_matches[mi].group(2).strip())
-                                            last_emitted_idx = seg_idx
+                                m_all = _find_compact_markers(accumulated)
+                                if len(m_all) > 1:
+                                    last_emitted_idx = _emit_from_matches(
+                                        accumulated, m_all, len(m_all) - 1, last_emitted_idx
+                                    )
                     except Exception:
                         pass
                 elif not saw_sse:
@@ -1403,17 +1474,18 @@ class OpenAICompatibleTranslator(BaseTranslator):
         if not saw_sse and non_sse_lines:
             try:
                 data = json.loads("\n".join(non_sse_lines))
-                accumulated = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
+                first_choice = (data.get("choices") or [{}])[0] or {}
+                if first_choice.get("finish_reason") == "length":
+                    _log_event(
+                        f"[{self.engine_name}] Aviso: resposta cortada por limite de tokens (finish_reason=length)."
+                    )
+                accumulated = (first_choice.get("message") or {}).get("content", "")
             except Exception:
                 accumulated = "\n".join(non_sse_lines)
 
         if on_segment and accumulated:
-            final_matches = list(re.finditer(r"\[\[(\d+)\]\][ \t]*([^\n\r]*)", accumulated))
-            for m in final_matches:
-                idx = int(m.group(1))
-                if idx > last_emitted_idx:
-                    on_segment(idx, m.group(2).strip())
-                    last_emitted_idx = idx
+            m_all = _find_compact_markers(accumulated)
+            _emit_from_matches(accumulated, m_all, len(m_all), last_emitted_idx)
         return accumulated
 
     def _translate_group(
@@ -2216,12 +2288,35 @@ def build_translator(
             editorial_ptbr=editorial_ptbr,
             use_context=use_context,
         )
+    if engine == "local_llm" and provider_profile is None:
+        from providers import get_profile_by_id, load_profiles
+        provider_profile = get_profile_by_id("ollama_local") or (load_profiles()[0] if load_profiles() else None)
     if provider_profile is not None:
+        from providers import is_ollama_profile
+
         compact_fmt = (
             compact_format
             if compact_format is not None
             else getattr(provider_profile, "compact_format", False)
         )
+        if is_ollama_profile(provider_profile):
+            ol_base = (provider_profile.base_url or OllamaTranslator.DEFAULT_URL).strip().rstrip("/")
+            if ol_base.endswith("/v1"):
+                ol_base = ol_base[:-3]
+            return OllamaTranslator(
+                model=provider_profile.model or ollama_model,
+                base_url=ol_base,
+                source_lang=source_lang,
+                target_lang=target_lang,
+                glossary=glossary,
+                cache=cache,
+                timeout=getattr(provider_profile, "timeout", 180),
+                editorial_ptbr=editorial_ptbr,
+                use_context=use_context,
+                compact_format=compact_fmt,
+                max_batch_chars=getattr(provider_profile, "max_batch_chars", 3200),
+                max_batch_items=getattr(provider_profile, "max_batch_items", 20),
+            )
         return OpenAICompatibleTranslator(
             base_url=provider_profile.base_url,
             api_key=provider_profile.get_api_key(),

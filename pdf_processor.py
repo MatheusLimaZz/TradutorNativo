@@ -166,14 +166,41 @@ def _safe_expand_rect(rect: fitz.Rect, page_rect: fitz.Rect, all_rects: list[fit
 
 
 def list_pdf_units(input_path: str) -> list[dict[str, Any]]:
-    """List pages in a PDF file."""
+    """List pages in a PDF file, enriching labels with PDF Outline/Bookmarks when available."""
     if not os.path.exists(input_path):
         return []
     try:
         doc = fitz.open(input_path)
         total = len(doc)
+        outline_by_page: dict[int, str] = {}
+        try:
+            for item in doc.get_toc() or []:
+                if len(item) >= 3:
+                    p_1based = int(item[2])
+                    title = str(item[1] or "").strip()
+                    if 1 <= p_1based <= total and title and p_1based not in outline_by_page:
+                        outline_by_page[p_1based] = title
+        except Exception:
+            pass
         doc.close()
-        return [{"index": i, "title": f"Página {i + 1}", "kind": "page"} for i in range(total)]
+        units: list[dict[str, Any]] = []
+        for i in range(total):
+            p_num = i + 1
+            bm = outline_by_page.get(p_num, "")
+            label = f"Pág. {p_num} — {bm}" if bm else f"Página {p_num}"
+            units.append(
+                {
+                    "index": i,
+                    "title": bm or f"Página {p_num}",
+                    "display_label": label,
+                    "section_type": "page",
+                    "is_narrative": True,
+                    "chapter_number": str(p_num),
+                    "icon": "⚪",
+                    "kind": "page",
+                }
+            )
+        return units
     except Exception:
         return []
 
@@ -218,6 +245,7 @@ def translate_pdf(
     job_store: Optional[JobStore] = None,
     chapter_range: Optional[tuple[int, int]] = None,
     chapter_done_cb: Optional[Callable[[int], None]] = None,
+    skip_non_narrative: bool = False,
 ) -> str:
     """Translate a PDF in-place by redacting original text and inserting auto-fitted HTML boxes."""
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
@@ -321,6 +349,7 @@ def translate_pdf(
                 progress_cb=progress_callback,
                 chapter_done_cb=chapter_done_cb,
                 cancel_check=cancel_check,
+                skip_non_narrative=skip_non_narrative,
             )
             if job_store and job_id:
                 job_store.set_job_status(job_id, "done")

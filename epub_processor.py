@@ -13,8 +13,14 @@ from typing import Any, Callable, Optional
 
 from bs4 import BeautifulSoup, NavigableString, Tag
 
-from chapter_runner import Unit, run_units
+from chapter_runner import Unit, is_unit_included, run_units
 from job_store import JobStore, compute_file_hash
+from section_classifier import (
+    classify_epub_section,
+    extract_epub_toc_map_from_dir,
+    extract_epub_toc_map_from_zip,
+    extract_opf_section_hints,
+)
 from translator_engine import BaseTranslator, TranslationCancelled, _log_event
 
 SKIP_PARENTS = {"script", "style", "code", "pre", "svg", "math", "noscript"}
@@ -306,8 +312,8 @@ def _insert_bilingual_original(element: Tag, soup: BeautifulSoup) -> None:
         element.insert_before(orig_div)
 
 
-def _get_epub_spine_zip_paths(zf: zipfile.ZipFile) -> list[str]:
-    """Resolve spine-ordered HTML/XHTML archive paths inside an open EPUB ZipFile."""
+def _get_epub_spine_and_opf(zf: zipfile.ZipFile) -> tuple[list[str], Optional[BeautifulSoup], str]:
+    """Resolve spine-ordered archive paths plus parsed OPF soup and OPF base directory."""
     namelist = zf.namelist()
     opf_path = None
     if "META-INF/container.xml" in namelist:
@@ -324,7 +330,8 @@ def _get_epub_spine_zip_paths(zf: zipfile.ZipFile) -> list[str]:
                 opf_path = n
                 break
     if not opf_path:
-        return sorted(n for n in namelist if n.lower().endswith((".xhtml", ".html", ".htm")))
+        files = sorted(n for n in namelist if n.lower().endswith((".xhtml", ".html", ".htm")))
+        return files, None, ""
 
     opf_dir = os.path.dirname(opf_path)
     opf_soup = BeautifulSoup(zf.read(opf_path), "xml")
@@ -348,31 +355,51 @@ def _get_epub_spine_zip_paths(zf: zipfile.ZipFile) -> list[str]:
 
     if not spine_files:
         spine_files = sorted(n for n in namelist if n.lower().endswith((".xhtml", ".html", ".htm")))
+    return spine_files, opf_soup, opf_dir
+
+
+def _get_epub_spine_zip_paths(zf: zipfile.ZipFile) -> list[str]:
+    """Resolve spine-ordered HTML/XHTML archive paths inside an open EPUB ZipFile."""
+    spine_files, _opf_soup, _opf_dir = _get_epub_spine_and_opf(zf)
     return spine_files
 
 
 def list_epub_units(input_path: str) -> list[dict[str, Any]]:
-    """Quickly inspect an EPUB file to list chapter units without full extraction."""
+    """Quickly inspect an EPUB file to list semantically classified chapter units without full extraction."""
     if not os.path.exists(input_path):
         return []
     units: list[dict[str, Any]] = []
     try:
         with zipfile.ZipFile(input_path, "r") as zf:
-            spine_files = _get_epub_spine_zip_paths(zf)
+            spine_files, opf_soup, opf_dir = _get_epub_spine_and_opf(zf)
+            opf_hints = extract_opf_section_hints(opf_soup, opf_dir) if opf_soup else {}
+            toc_map = extract_epub_toc_map_from_zip(zf, opf_soup=opf_soup, opf_dir=opf_dir)
             for idx, sf in enumerate(spine_files):
-                title = ""
+                sample_html = ""
                 try:
                     with zf.open(sf) as f:
-                        header_bytes = f.read(4096)
-                    sample_soup = BeautifulSoup(header_bytes.decode("utf-8", errors="replace"), "html.parser")
-                    h = sample_soup.find(["h1", "h2", "h3", "title"])
-                    if h:
-                        title = h.get_text(" ", strip=True)
+                        header_bytes = f.read(6144)
+                    sample_html = header_bytes.decode("utf-8", errors="replace")
                 except Exception:
                     pass
-                if not title:
-                    title = os.path.splitext(os.path.basename(sf))[0]
-                units.append({"index": idx, "title": title, "kind": "chapter"})
+                info = classify_epub_section(
+                    rel_path=sf,
+                    html_sample=sample_html,
+                    opf_hint=opf_hints.get(sf, ""),
+                    toc_title=toc_map.get(sf, ""),
+                )
+                units.append(
+                    {
+                        "index": idx,
+                        "title": info.title,
+                        "display_label": info.display_label,
+                        "section_type": info.section_type,
+                        "is_narrative": info.is_narrative,
+                        "chapter_number": info.chapter_number,
+                        "icon": info.icon,
+                        "kind": "chapter",
+                    }
+                )
     except Exception as exc:
         _log_event(f"[epub] Erro ao listar capítulos: {exc}")
     return units
@@ -482,6 +509,7 @@ def translate_epub(
     job_store: Optional[JobStore] = None,
     chapter_range: Optional[tuple[int, int]] = None,
     chapter_done_cb: Optional[Callable[[int], None]] = None,
+    skip_non_narrative: bool = False,
 ) -> str:
     """Translate an EPUB file while preserving structure, styles, images, and TOC."""
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
@@ -526,12 +554,31 @@ def translate_epub(
         if progress_callback:
             progress_callback(0, 100, f"Analisando estrutura ({len(content_files)} capítulos)...")
 
+        opf_hints: dict[str, str] = {}
+        toc_map: dict[str, str] = {}
+        opf_soup_main = None
+        opf_dir_main = ""
+        if opf_files:
+            try:
+                with open(opf_files[0], "rb") as f:
+                    opf_soup_main = BeautifulSoup(f.read(), "xml")
+                opf_dir_main = os.path.relpath(os.path.dirname(opf_files[0]), temp_dir).replace("\\", "/")
+                if opf_dir_main == ".":
+                    opf_dir_main = ""
+                opf_hints = extract_opf_section_hints(opf_soup_main, opf_dir_main)
+            except Exception:
+                opf_soup_main = None
+        try:
+            toc_map = extract_epub_toc_map_from_dir(temp_dir, opf_soup=opf_soup_main, opf_dir=opf_dir_main)
+        except Exception:
+            toc_map = {}
+
         lang_code = _target_lang_bcp47(translator.target_lang)
         units: list[Unit] = []
         chapter_records: list[dict] = []
         ncx_records: list[dict] = []
 
-        # 1. Parse all HTML/XHTML chapters upfront into units
+        # 1. Parse all HTML/XHTML chapters upfront into classified units
         for chapter_idx, fpath in enumerate(content_files):
             if cancel_check and cancel_check():
                 raise TranslationCancelled("Tradução cancelada pelo usuário.")
@@ -556,13 +603,25 @@ def translate_epub(
                     tag_maps.append(tmap)
                     chapter_texts.append(serialized)
 
-            title_node = soup.find(["h1", "h2", "h3"])
-            title_text = title_node.get_text(" ", strip=True) if title_node else ""
-            if not title_text:
-                title_text = os.path.splitext(os.path.basename(fpath))[0]
+            rel_zip = os.path.relpath(fpath, temp_dir).replace("\\", "/")
+            info = classify_epub_section(
+                rel_path=rel_zip,
+                html_sample=raw_bytes[:6144].decode("utf-8", errors="replace"),
+                opf_hint=opf_hints.get(rel_zip, ""),
+                toc_title=toc_map.get(rel_zip, ""),
+                text_block_count=len(chapter_texts),
+            )
 
             units.append(
-                Unit(index=chapter_idx, title=title_text, kind="chapter", texts=chapter_texts)
+                Unit(
+                    index=chapter_idx,
+                    title=info.title,
+                    kind="chapter",
+                    texts=chapter_texts,
+                    section_type=info.section_type,
+                    display_label=info.display_label,
+                    is_narrative=info.is_narrative,
+                )
             )
             chapter_records.append(
                 {
@@ -572,7 +631,7 @@ def translate_epub(
                     "active_blocks": active_blocks,
                     "tag_maps": tag_maps,
                     "chapter_index": chapter_idx,
-                    "title": title_text,
+                    "title": info.display_label or info.title,
                 }
             )
 
@@ -607,7 +666,15 @@ def translate_epub(
         toc_unit_idx = len(chapter_records)
         if ncx_texts:
             units.append(
-                Unit(index=toc_unit_idx, title="Índice / TOC", kind="toc", texts=ncx_texts)
+                Unit(
+                    index=toc_unit_idx,
+                    title="[Sumário]",
+                    kind="toc",
+                    texts=ncx_texts,
+                    section_type="toc",
+                    display_label="[Sumário]",
+                    is_narrative=False,
+                )
             )
 
         # 3. Translate units in order via chapter_runner and track in job_store
@@ -635,6 +702,7 @@ def translate_epub(
                 progress_cb=progress_callback,
                 chapter_done_cb=chapter_done_cb,
                 cancel_check=cancel_check,
+                skip_non_narrative=skip_non_narrative,
             )
             if job_store and job_id:
                 job_store.set_job_status(job_id, "done")
@@ -651,10 +719,13 @@ def translate_epub(
             progress_callback(100, 100, "Aplicando traduções e salvando capítulos...")
 
         # 4. Write translated chapters back preserving structure & inline tags
-        start_r, end_r = chapter_range if chapter_range else (None, None)
         for rec in chapter_records:
-            one_based = rec["chapter_index"] + 1
-            if start_r is not None and end_r is not None and not (start_r <= one_based <= end_r):
+            unit_obj = units[rec["chapter_index"]]
+            if not is_unit_included(
+                unit_obj,
+                chapter_range=chapter_range,
+                skip_non_narrative=skip_non_narrative,
+            ):
                 continue
             soup = rec["soup"]
             translated_slice = translated_units[rec["chapter_index"]]
@@ -692,7 +763,15 @@ def translate_epub(
                 f.write(_serialize_markup(soup, rec["xml_mode"]))
 
         # 5. Write translated NCX TOC labels
-        if ncx_texts and len(translated_units) > toc_unit_idx:
+        if (
+            ncx_texts
+            and len(translated_units) > toc_unit_idx
+            and is_unit_included(
+                units[toc_unit_idx],
+                chapter_range=chapter_range,
+                skip_non_narrative=skip_non_narrative,
+            )
+        ):
             translated_labels = translated_units[toc_unit_idx]
             lbl_pos = 0
             for rec in ncx_records:

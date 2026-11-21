@@ -191,3 +191,135 @@ def reset_default_profiles() -> list[ProviderProfile]:
     """Reset providers.json to DEFAULT_PROFILES and return them."""
     save_profiles(DEFAULT_PROFILES)
     return load_profiles()
+
+
+def is_ollama_profile(profile: Optional[ProviderProfile]) -> bool:
+    """Return True if profile points to a local/native Ollama instance."""
+    if profile is None:
+        return False
+    url = (profile.base_url or "").lower()
+    return (
+        profile.id == "ollama_local"
+        or profile.cache_namespace == "ollama"
+        or ":11434" in url
+    )
+
+
+def is_local_profile(profile: Optional[ProviderProfile]) -> bool:
+    """Return True if profile represents a locally hosted model server."""
+    if profile is None:
+        return False
+    url = (profile.base_url or "").lower()
+    return (
+        is_ollama_profile(profile)
+        or profile.id == "lmstudio_local"
+        or profile.cache_namespace == "lmstudio"
+        or "localhost" in url
+        or "127.0.0.1" in url
+    )
+
+
+def get_profile_models(profile: Optional[ProviderProfile]) -> list[str]:
+    """Query models currently exposed by a local or remote provider profile."""
+    if profile is None:
+        return []
+    import requests
+    if is_ollama_profile(profile):
+        base = (profile.base_url or "http://localhost:11434").rstrip("/")
+        if base.endswith("/v1"):
+            base = base[:-3]
+        try:
+            resp = requests.get(f"{base}/api/tags", timeout=3)
+            resp.raise_for_status()
+            return [m["name"] for m in resp.json().get("models", []) if isinstance(m, dict) and "name" in m]
+        except Exception:
+            return []
+    v1 = (profile.base_url or "http://localhost:1234/v1").strip().rstrip("/")
+    if not v1.endswith("/openai") and not v1.endswith("/v1"):
+        v1 = f"{v1}/v1"
+    headers = {"Content-Type": "application/json"}
+    key = profile.get_api_key()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    try:
+        resp = requests.get(f"{v1}/models", headers=headers, timeout=3)
+        resp.raise_for_status()
+        return [
+            m["id"].removeprefix("models/")
+            for m in resp.json().get("data", [])
+            if isinstance(m, dict) and "id" in m
+        ]
+    except Exception:
+        return []
+
+
+def discover_local_servers(
+    ollama_url: str = "http://localhost:11434",
+    lmstudio_url: str = "http://localhost:1234",
+) -> dict[str, Any]:
+    """Probe Ollama, LM Studio, and common local /v1 server ports in parallel."""
+    import concurrent.futures
+    import requests
+
+    ol_base = (ollama_url or "http://localhost:11434").strip().rstrip("/")
+    if ol_base.endswith("/v1"):
+        ol_base = ol_base[:-3]
+    lm_base = (lmstudio_url or "http://localhost:1234").strip().rstrip("/")
+    lm_v1 = lm_base if lm_base.endswith("/v1") else f"{lm_base}/v1"
+
+    def _probe_ollama() -> dict[str, Any]:
+        try:
+            resp = requests.get(f"{ol_base}/api/tags", timeout=2)
+            resp.raise_for_status()
+            models = [m["name"] for m in resp.json().get("models", []) if isinstance(m, dict) and "name" in m]
+            return {"online": True, "models": models, "error": None, "url": ol_base}
+        except Exception as exc:
+            return {"online": False, "models": [], "error": str(exc), "url": ol_base}
+
+    def _probe_lmstudio() -> dict[str, Any]:
+        try:
+            resp = requests.get(f"{lm_v1}/models", timeout=2)
+            resp.raise_for_status()
+            models = [m["id"] for m in resp.json().get("data", []) if isinstance(m, dict) and "id" in m]
+            return {"online": True, "models": models, "error": None, "url": lm_base}
+        except Exception as exc:
+            return {"online": False, "models": [], "error": str(exc), "url": lm_base}
+
+    def _test_port(port: int) -> Optional[int]:
+        try:
+            resp = requests.get(f"http://localhost:{port}/v1/models", timeout=0.25)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict) and "data" in data:
+                    return port
+        except Exception:
+            pass
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        fut_ol = ex.submit(_probe_ollama)
+        fut_lm = ex.submit(_probe_lmstudio)
+        fut_ports = {ex.submit(_test_port, p): p for p in (11434, 1234, 8080, 1337)}
+        ollama_info = fut_ol.result()
+        lmstudio_info = fut_lm.result()
+        discovered_ports = sorted(
+            p for f, p in fut_ports.items() if f.result() is not None
+        )
+
+    servers: list[dict[str, Any]] = []
+    if ollama_info["online"]:
+        servers.append({"name": "Ollama", "models": ollama_info["models"], "url": ol_base})
+    if lmstudio_info["online"]:
+        servers.append({"name": "LM Studio", "models": lmstudio_info["models"], "url": lm_base})
+    for p in discovered_ports:
+        if (p == 11434 and ollama_info["online"]) or (p == 1234 and lmstudio_info["online"]):
+            continue
+        servers.append({"name": f"Local :{p}", "models": [], "url": f"http://localhost:{p}/v1"})
+
+    return {
+        "ollama": ollama_info,
+        "lmstudio": lmstudio_info,
+        "discovered_ports": discovered_ports,
+        "all_local_online": bool(ollama_info["online"] or lmstudio_info["online"] or discovered_ports),
+        "servers": servers,
+    }

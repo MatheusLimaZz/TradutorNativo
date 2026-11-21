@@ -15,6 +15,28 @@ class Unit:
     title: str
     kind: str  # "chapter" | "page" | "toc"
     texts: list[str]
+    section_type: str = "chapter"
+    display_label: str = ""
+    is_narrative: bool = True
+
+
+def is_unit_included(
+    unit: Unit,
+    chapter_range: Optional[tuple[int, int]] = None,
+    skip_non_narrative: bool = False,
+) -> bool:
+    """Return True if unit should be translated under skip_non_narrative and chapter_range filters."""
+    if skip_non_narrative:
+        if unit.kind == "toc" or not unit.is_narrative:
+            return False
+    if chapter_range is not None:
+        start_r, end_r = chapter_range
+        one_based = unit.index + 1
+        if unit.kind in ("chapter", "page"):
+            return start_r <= one_based <= end_r
+        if unit.kind == "toc":
+            return not skip_non_narrative
+    return True
 
 
 def run_units(
@@ -26,6 +48,7 @@ def run_units(
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
     chapter_done_cb: Optional[Callable[[int], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    skip_non_narrative: bool = False,
 ) -> list[list[str]]:
     """Process translation units in order, respecting preferred group size and chapter ranges."""
     if not units:
@@ -36,28 +59,25 @@ def run_units(
     # 1. Initialize chapters and segments in job_store if provided (single batched transaction)
     if job_store and job_id:
         unit_records = [
-            (u.index, u.title, u.kind, u.texts, [translator.cache_key_for(t) for t in u.texts])
+            (
+                u.index,
+                u.display_label or u.title,
+                u.kind,
+                u.texts,
+                [translator.cache_key_for(t) for t in u.texts],
+                u.section_type,
+            )
             for u in units
         ]
         job_store.init_units_batch(job_id, unit_records)
 
-    # 2. Separate active units from skipped units based on chapter_range (1-based)
+    # 2. Separate active units from skipped units based on chapter_range and semantic role
     included_units: list[Unit] = []
-    start_r, end_r = chapter_range if chapter_range else (None, None)
-
     for u in units:
         if cancel_check and cancel_check():
             raise TranslationCancelled("Tradução cancelada pelo usuário.")
 
-        one_based = u.index + 1
-        is_in_range = True
-        if start_r is not None and end_r is not None:
-            if u.kind in ("chapter", "page"):
-                is_in_range = (start_r <= one_based <= end_r)
-            elif u.kind == "toc":
-                is_in_range = True
-
-        if is_in_range:
+        if is_unit_included(u, chapter_range=chapter_range, skip_non_narrative=skip_non_narrative):
             included_units.append(u)
         else:
             # Skipped units retain their original source texts

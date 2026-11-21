@@ -112,6 +112,7 @@ def translate_mobi(
     job_store: Optional[JobStore] = None,
     chapter_range: Optional[tuple[int, int]] = None,
     chapter_done_cb: Optional[Callable[[int], None]] = None,
+    skip_non_narrative: bool = False,
 ) -> str:
     """Translate a MOBI/AZW3 file by converting via EPUB and optionally back to MOBI/AZW3."""
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
@@ -154,6 +155,7 @@ def translate_mobi(
             job_store=job_store,
             chapter_range=chapter_range,
             chapter_done_cb=chapter_done_cb,
+            skip_non_narrative=skip_non_narrative,
         )
 
         if cancel_check and cancel_check():

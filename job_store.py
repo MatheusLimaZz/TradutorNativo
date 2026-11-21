@@ -56,10 +56,17 @@ class JobStore:
                     total_segments INTEGER,
                     done_segments INTEGER,
                     status TEXT,
+                    section_type TEXT DEFAULT '',
                     PRIMARY KEY (job_id, chapter)
                 )
                 """
             )
+            cur = self._conn.execute("PRAGMA table_info(job_chapters)")
+            ch_cols = [r[1] for r in cur.fetchall()]
+            if "section_type" not in ch_cols:
+                self._conn.execute(
+                    "ALTER TABLE job_chapters ADD COLUMN section_type TEXT DEFAULT ''"
+                )
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS job_segments (
@@ -122,6 +129,7 @@ class JobStore:
         kind: str,
         texts: list[str],
         cache_keys: list[str],
+        section_type: str = "",
     ) -> None:
         """Initialize or update a chapter unit and its segments."""
         with self._lock:
@@ -135,10 +143,10 @@ class JobStore:
 
             self._conn.execute(
                 """
-                INSERT OR REPLACE INTO job_chapters (job_id, chapter, title, kind, total_segments, done_segments, status)
-                VALUES (?, ?, ?, ?, ?, 0, ?)
+                INSERT OR REPLACE INTO job_chapters (job_id, chapter, title, kind, total_segments, done_segments, status, section_type)
+                VALUES (?, ?, ?, ?, ?, 0, ?, ?)
                 """,
-                (job_id, chapter_idx, title, kind, total, current_status),
+                (job_id, chapter_idx, title, kind, total, current_status, section_type or ""),
             )
 
             segment_rows = [
@@ -157,7 +165,7 @@ class JobStore:
     def init_units_batch(
         self,
         job_id: str,
-        unit_records: list[tuple[int, str, str, list[str], list[str]]],
+        unit_records: list[tuple[Any, ...]],
     ) -> None:
         """Initialize or update all chapter units and their segments in one SQLite transaction."""
         if not unit_records:
@@ -171,16 +179,20 @@ class JobStore:
 
             chapter_rows = []
             segment_rows = []
-            for chapter_idx, title, kind, texts, cache_keys in unit_records:
+            for rec in unit_records:
+                chapter_idx, title, kind, texts, cache_keys = rec[:5]
+                section_type = rec[5] if len(rec) > 5 else ""
                 current_status = status_by_chapter.get(chapter_idx, "queued")
-                chapter_rows.append((job_id, chapter_idx, title, kind, len(texts), 0, current_status))
+                chapter_rows.append(
+                    (job_id, chapter_idx, title, kind, len(texts), 0, current_status, section_type or "")
+                )
                 for idx, (txt, ckey) in enumerate(zip(texts, cache_keys)):
                     segment_rows.append((job_id, chapter_idx, idx, txt, ckey))
 
             self._conn.executemany(
                 """
-                INSERT OR REPLACE INTO job_chapters (job_id, chapter, title, kind, total_segments, done_segments, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO job_chapters (job_id, chapter, title, kind, total_segments, done_segments, status, section_type)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 chapter_rows,
             )
@@ -260,14 +272,14 @@ class JobStore:
         with self._lock:
             cur = self._conn.execute(
                 """
-                SELECT chapter, title, kind, total_segments, done_segments, status
+                SELECT chapter, title, kind, total_segments, done_segments, status, COALESCE(section_type, '')
                 FROM job_chapters
                 WHERE job_id = ?
                 ORDER BY chapter ASC
                 """,
                 (job_id,),
             )
-            cols = ["chapter", "title", "kind", "total_segments", "done_segments", "status"]
+            cols = ["chapter", "title", "kind", "total_segments", "done_segments", "status", "section_type"]
             return [dict(zip(cols, row)) for row in cur.fetchall()]
 
     def get_segments(self, job_id: str, chapter_idx: int) -> list[dict[str, Any]]:
@@ -294,6 +306,29 @@ class JobStore:
                 ORDER BY chapter ASC, idx ASC
                 """,
                 (job_id,),
+            )
+            cols = ["chapter", "idx", "source_text", "cache_key"]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    def get_segments_by_status(
+        self,
+        job_id: str,
+        statuses: tuple[str, ...] = ("done",),
+    ) -> list[dict[str, Any]]:
+        if not statuses:
+            return []
+        placeholders = ",".join("?" for _ in statuses)
+        with self._lock:
+            cur = self._conn.execute(
+                f"""
+                SELECT s.chapter, s.idx, s.source_text, s.cache_key
+                FROM job_segments s
+                INNER JOIN job_chapters c
+                    ON s.job_id = c.job_id AND s.chapter = c.chapter
+                WHERE s.job_id = ? AND c.status IN ({placeholders})
+                ORDER BY s.chapter ASC, s.idx ASC
+                """,
+                (job_id, *statuses),
             )
             cols = ["chapter", "idx", "source_text", "cache_key"]
             return [dict(zip(cols, row)) for row in cur.fetchall()]

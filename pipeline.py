@@ -49,6 +49,7 @@ def translate_book(
     job_store: Optional[JobStore] = None,
     chapter_range: Optional[tuple[int, int]] = None,
     chapter_done_cb: Optional[Callable[[int], None]] = None,
+    skip_non_narrative: bool = False,
 ) -> str:
     """Route translation to the appropriate structure-preserving processor."""
     ext = os.path.splitext(input_path)[1].lower()
@@ -68,6 +69,7 @@ def translate_book(
             job_store=job_store,
             chapter_range=chapter_range,
             chapter_done_cb=chapter_done_cb,
+            skip_non_narrative=skip_non_narrative,
         )
 
     if ext == ".pdf":
@@ -81,6 +83,7 @@ def translate_book(
             job_store=job_store,
             chapter_range=chapter_range,
             chapter_done_cb=chapter_done_cb,
+            skip_non_narrative=skip_non_narrative,
         )
 
     return translate_mobi(
@@ -94,6 +97,7 @@ def translate_book(
         job_store=job_store,
         chapter_range=chapter_range,
         chapter_done_cb=chapter_done_cb,
+        skip_non_narrative=skip_non_narrative,
     )
 
 
@@ -105,6 +109,7 @@ def export_partial(
     bilingual: bool = False,
     mobi_output_format: str = "mobi",
     chapter_range: Optional[tuple[int, int]] = None,
+    skip_non_narrative: bool = False,
 ) -> str:
     """Generate a partial translated book from currently cached segments without making any network calls."""
     cache_translator = CacheOnlyTranslator(base_translator, cache=cache)
@@ -115,4 +120,5 @@ def export_partial(
         bilingual=bilingual,
         mobi_output_format=mobi_output_format,
         chapter_range=chapter_range,
+        skip_non_narrative=skip_non_narrative,
     )
