@@ -146,7 +146,7 @@ Comando para rodar:
 .venv\Scripts\python.exe test_pipeline.py
 ```
 
-### 5.2. Testes Cobertos (17 testes ao todo):
+### 5.2. Testes Cobertos (41 testes ao todo):
 1. `test_epub_spine_order`: Valida que o EPUB traduz na ordem exata definida no `<spine>` do OPF, e não na ordem alfabética dos arquivos.
 2. `test_epub_translation_and_bilingual`: Valida tradução estrutural e modo bilíngue de EPUB.
 3. `test_glossary_backward_compatibility_empty`: Garante que, sem glossário, o hash SHA-256 gerado é byte a byte idêntico ao histórico do aplicativo.
@@ -162,13 +162,32 @@ Comando para rodar:
 13. `test_mobi_translation_via_calibre`: Valida pipeline de conversão MOBI.
 14. `test_native_settings_persistence_and_pipeline`: Valida persistência de configurações de saída.
 15. `test_ollama_batch_parsing_and_fallback`: Valida parsing de blocos `<seg id="N">` no Ollama.
-16. `test_pdf_translation_preserves_graphics_and_accents`: Valida integridade vetorial e textual em PDF.
+16. `test_pdf_translation_preserves_graphics_and_accents`: Valida integridade vetorial, acentuação e emissão do progresso final em PDF.
 17. `test_restore_inline_tags_preserves_dropped_outer_anchor`: Valida preservação de tags inline HTML `<tN>`.
 18. `test_openai_compatible_translator_and_profiles`: Valida payload OpenAI `/v1`, extração de `<seg id="N">`, retentativa automática em HTTP 429, cabeçalho de autenticação Bearer e preservação de ordem em execução multithread.
 19. `test_translate_preview_does_not_cache`: Valida tradução isolada para prévia sem alterar contagem de registros do cache SQLite.
 20. `test_editorial_postprocess`: Valida reticências tipográficas `…`, normalização de espaços, travessões de diálogo estilo PT-BR e condições de segurança negativas (não alterar citações internas, aspas desbalanceadas ou tags `<tN>`).
 21. `test_google_protected_tokens_and_glossary`: Valida substituição de termos `keep` por tokens `⟦ZQX{idx}⟧`, restauração tolerante a espaços do Google, fallback automático de retradução quando token é perdido e pós-substituição de termos literais para estratégia `translate`.
 22. `test_google_adaptive_backoff_429`: Valida detecção de 3 erros 429 consecutivos, redução automática de workers para 1 e aplicação de retardo exponencial.
+23. `test_qa_validation`: Valida heurísticas de verificação de qualidade pós-tradução.
+24. `test_preceding_context_injection`: Valida injeção de contexto deslizante no prompt de motores compatíveis com OpenAI.
+25. `test_book_analyzer_statistical`: Valida extração estatística de entidades capitalizadas e filtragem de stopwords.
+26. `test_hybrid_translator_success_and_fallback`: Valida tradução híbrida Google + revisão LLM e fallback seguro em caso de falha.
+27. `test_cache_only_translator_and_partial_export`: Valida exportação parcial usando apenas o cache local via `CacheOnlyTranslator`.
+28. `test_manual_translation_cache_protection`: Valida proteção de edições manuais (`manual=1`) contra sobrescrita automática.
+29. `test_compact_format_and_streaming`: Valida parsing de marcadores compactos `[[N]]`, bissecção em falta de marcadores e streaming SSE.
+30. `test_book_glossary_persistence`: Valida `load_book_glossary` e `save_book_glossary`.
+31. `test_native_app_start_translation_flow`: Valida inicialização da `MainWindow` e disparo de tradução totalmente isolados/offline.
+32. `test_build_translator_all_engines_accept_editorial_ptbr`: Valida que todos os motores instanciados via `build_translator` aceitam `editorial_ptbr=True`.
+33. `test_app_paths_migration`: Valida migração única para `target_dir` sem sobrescrever arquivos existentes e sem parear `-wal`/`-shm` antigos em banco já existente.
+34. `test_openai_preferred_group_size_and_workers`: Valida agrupamento até `max_batch_items * workers` e paralelismo de workers em `OpenAICompatibleTranslator`.
+35. `test_openai_429_retry_delay_and_no_silent_passthrough`: Valida leitura de `retryDelay` JSON em HTTP 429 e disparo de `RuntimeError` após esgotar 6 tentativas sem gravar/devolver texto em inglês silenciosamente.
+36. `test_openai_reasoning_effort_and_400_fallback`: Valida envio de `reasoning_effort` e remoção permanente após resposta HTTP 400.
+37. `test_ollama_dynamic_num_ctx_and_think_false`: Valida dimensionamento dinâmico de `num_ctx` (1536–4096) em `OllamaTranslator` e envio de `think: False` em modelos thinking (`qwen3`, etc.).
+38. `test_hybrid_parallel_glossary_and_fallback_not_cached`: Valida injeção de glossário, paralelismo de sub-lotes no `HybridTranslator` e não gravação em cache do rascunho em fallback.
+39. `test_delete_many_preserves_manual`: Valida exclusão em massa no cache via `delete_many(..., preserve_manual=True)` mantendo entradas `manual=1`.
+40. `test_extract_preview_snippet_and_job_store_batch`: Valida extração rápida para prévia em EPUB/PDF e criação atômica via `JobStore.init_units_batch`.
+41. `test_sliding_context_receives_live_translations`: Valida que lotes subsequentes recebem traduções reais no contexto deslizante em vez de `(ainda não traduzido)`.
 
 ### 5.3. Validação do Executável Portável
 Para compilar e gerar a pasta portável:
@@ -267,9 +286,9 @@ Saída verificada em: `dist\TradutorNativo\TradutorNativo.exe` (executável gera
 - **Botão "Retraduzir Problemáticos (QA)":** Quando detectadas não conformidades pós-tradução, exibe o botão na barra de progresso. Ao clicar, o sistema remove do cache SQLite **apenas** as chaves dos segmentos defeituosos (`cache.delete_many`), redefine o status dos capítulos afetados no `job_store` para `"pending"` e reexecuta o pipeline — todos os segmentos perfeitos são lidos instantaneamente do cache em milissegundos.
 
 ### 7.7. Modo Híbrido "Google + Revisão por IA" (`HybridTranslator`)
-- **Melhor Relação Velocidade/Qualidade:** O motor `"hybrid"` traduz primeiro o lote inteiro com a velocidade de 8 threads do Google Translate.
-- **Polimento Editorial Mínimo:** A IA revisora recebe os pares `<src>` e `<draft>` com a instrução estrita de atuar como revisor literário: corrigir fluidez e concordância com o mínimo de alterações necessárias, preservando tags e glossário.
-- **Fallback Resiliente:** Caso a chamada à IA falhe, expire ou devolva tags malformadas, o `HybridTranslator` preserva com 100% de segurança o rascunho do Google, garantindo que o livro nunca seja corrompido ou interrompido.
+- **Melhor Relação Velocidade/Qualidade:** O motor `"hybrid"` traduz primeiro o lote inteiro com os 4 workers (`MAX_WORKERS = 4`) do `GoogleBatchTranslator`.
+- **Polimento Editorial Mínimo em Paralelo:** A IA revisora recebe os pares (`original` + `draft` do Google) com glossário filtrado por relevância no sub-lote, executando os sub-lotes em paralelo conforme `reviewer.workers`, `max_batch_chars` e `max_batch_items`.
+- **Fallback Resiliente Sem Poluir Cache:** Erros fatais de configuração no sub-lote 0 falham rapidamente (`RuntimeError`). Caso sub-lotes subsequentes falhem transitoriamente ou devolvam tags malformadas, o `HybridTranslator` preserva o rascunho do Google sem gravar o rascunho não revisado no cache `hybrid` (via `_skip_cache_cores`), permitindo futura retradução quando a IA estiver disponível.
 - **Namespace de Cache:** Chave gerada com `engine_name="hybrid"` e `model_id="google+<modelo_revisor>"`.
 
 ---
@@ -321,13 +340,14 @@ Saída verificada em: `dist\TradutorNativo\TradutorNativo.exe` (executável gera
 
 ## 9. Sumário de Execução e Status do Projeto
 
-Todas as 4 fases planejadas no [PLANO_EXECUCAO.md](PLANO_EXECUCAO.md) foram integralmente concluídas, testadas e compiladas:
+Todas as fases planejadas no [PLANO_EXECUCAO.md](PLANO_EXECUCAO.md) (Fases 0–3 e o ciclo de otimização estrutural/velocidade) foram concluídas, testadas e compiladas:
 - **Fase 0 (Fundação):** ✅ Concluída (Ordem pelo OPF spine, JobStore sequencial, glossário estruturado isolado por termos, seletor de capítulos).
 - **Fase 1 (Ganhos Rápidos):** ✅ Concluída (OpenAICompatibleTranslator, cofre seguro via Windows Credential Vault, prévia de 1 parágrafo, pós-processamento editorial PT-BR com travessões, proteção de nomes `⟦ZQX{n}⟧` e backoff adaptativo 429 no Google).
 - **Fase 2 (Qualidade):** ✅ Concluída (Analisador estatístico < 2s, classificação com IA, painel visual de termos, glossários por série, contexto deslizante entre lotes, QA automático com botão de retradução pontual, motor híbrido Google + Revisão IA).
 - **Fase 3 (UX ao Vivo):** ✅ Concluída (CacheOnlyTranslator, exportação parcial instantânea, Leitor ao Vivo em duas abas, edição manual protegida `manual=1`, marcadores compactos `[[N]]` com streaming SSE, buffer desacoplado com timer de 100ms e limite de 5.000 linhas).
-- **Suíte de Testes:** 31 testes passando em ~4 segundos (100% de sucesso).
-- **Executável Final:** Compilado e verificado em `dist\TradutorNativo\TradutorNativo.exe`.
+- **Ciclo de Velocidade & Estabilidade (Seção 11):** ✅ Concluído (Persistência segura em `%APPDATA%\TradutorNativo`, agrupamento paralelo real para IA local/nuvem, calibração anti-429 para Gemini Flash, `num_ctx` dinâmico + `think=False` no Ollama, contexto deslizante ao vivo e correções de UI/pipeline).
+- **Suíte de Testes:** 41 testes passando em ~5–6 segundos (100% offline, 0 falhas).
+- **Executável Final:** Compilado em `dist\TradutorNativo\TradutorNativo.exe`.
 
 ---
 
@@ -378,4 +398,50 @@ Esta seção registra em detalhes os erros identificados durante a utilização 
 - **Solução Implementada:**
   1. Adicionado o parâmetro opcional `editorial_ptbr: bool = False` nas assinaturas de `__init__` de `OllamaTranslator` e `LMStudioTranslator` em [translator_engine.py](translator_engine.py), repassando-o corretamente para `super().__init__(..., editorial_ptbr=editorial_ptbr)`.
   2. Criado o teste unitário `test_build_translator_all_engines_accept_editorial_ptbr` em [test_pipeline.py](test_pipeline.py), que instancia programaticamente todos os 5 motores (`google`, `ollama`, `lmstudio`, `openai_compat`, `hybrid`) com `editorial_ptbr=True` para prevenir qualquer regressão de interface.
-  3. Suíte de testes expandida para 32 testes automatizados (100% aprovados).
+  3. Suíte de testes expandida para 32 testes automatizados (100% aprovados no momento da correção; atualmente 41 testes).
+
+---
+
+## 11. Otimizações de Velocidade (Nuvem & Local), Proteção em `%APPDATA%` e Correções Estruturais
+
+Análise dos logs reais de execução (`translator.log` em conjunto com `providers.json` e o banco `cache.db`) identificou os gargalos que derrubavam a vazão tanto na IA em nuvem quanto na IA local, além do risco de perda de dados durante recompilações do executável.
+
+### 11.1. Proteção de Dados Persistentes (`app_paths.py` e `build_exe.bat`)
+- **Problema:** Em execuções congeladas via PyInstaller (`--onedir`), `cache.db`, `providers.json`, `settings.json`, `translator.log` e `glossaries/` ficavam dentro de `dist\TradutorNativo\`. Como o script `build_exe.bat` executa `pyinstaller --clean`, qualquer nova compilação podia sobrescrever ou apagar o histórico acumulado (~106.833 linhas de cache e perfis do usuário).
+- **Solução Implementada:**
+  - Novo módulo [app_paths.py](app_paths.py) com `get_data_dir()`, `get_cache_path()`, `get_log_path()`, `get_providers_path()`, `get_settings_path()`, `get_glossaries_dir()` e `get_default_output_dir()`.
+  - Quando congelado (`sys.frozen`), o diretório persistente passa a ser `%APPDATA%\TradutorNativo\`, com migração automática única (`migrate_legacy_data`) dos arquivos da pasta do executável sem sobrescrever arquivos já existentes no destino e sem parear `-wal`/`-shm` antigos sobre um `cache.db` pré-existente.
+  - [glossary.py](glossary.py), [providers.py](providers.py), [translator_engine.py](translator_engine.py) e [native_app.py](native_app.py) passaram a consumir `app_paths`.
+  - [build_exe.bat](build_exe.bat) passou a verificar `if errorlevel 1` após o PyInstaller para interromper em caso de falha de empacotamento.
+
+### 11.2. Velocidade na Nuvem (`OpenAICompatibleTranslator` e `providers.py`)
+- **Diagnóstico nos logs reais:** `OpenAICompatibleTranslator` herdava `preferred_group_size = 1`, impedindo o `ChapterRunner` de agrupar capítulos/unidades pequenas e matando o paralelismo mesmo com `workers > 1`. Além disso, `gemini_flash` estava configurado com micro-lotes (`max_batch_chars=2800`, `max_batch_items=16`, `compact_format=false`, `workers=4`), disparando dezenas de requisições pequenas por livro e provocando rajadas de `HTTP 429` no tier gratuito. Em caso de esgotamento de retries `429`, havia risco de retorno silencioso do original sem falha explícita.
+- **Soluções Implementadas:**
+  - `OpenAICompatibleTranslator` passou a definir `preferred_group_size = max(max_batch_items * workers, max_batch_items)`, habilitando o paralelismo real dos workers dentro de cada grupo.
+  - `ProviderProfile` ganhou o campo `reasoning_effort` (exposto também na `ProviderConfigDialog` em [native_app.py](native_app.py)), e `DEFAULT_PROFILES` foi recalibrado em [providers.py](providers.py):
+    - `gemini_flash`: `workers=2`, `max_batch_chars=12000`, `max_batch_items=50`, `compact_format=True`, `reasoning_effort="none"`.
+    - `groq`: `workers=2`, `max_batch_chars=6000`, `max_batch_items=30`, `compact_format=True`.
+    - `openrouter`: `workers=3`, `max_batch_chars=10000`, `max_batch_items=40`, `compact_format=True`.
+    - `ollama_local` / `lmstudio_local`: `workers=1`, `max_batch_chars=3200`, `max_batch_items=20`, `compact_format=True`.
+  - `_post_with_retries` em [translator_engine.py](translator_engine.py) reutiliza conexões HTTP keep-alive via `requests.Session` (`_make_session` / `_http_post`), remove automaticamente `reasoning_effort` para sempre se a API devolver `HTTP 400`, realiza até 6 retentativas em `HTTP 429` respeitando `Retry-After` ou `retryDelay` do corpo JSON (`_parse_retry_delay`), falha rapidamente em `400/401/403/404`, realiza até 3 tentativas em `ConnectionError`/`Timeout`, registra aviso em `finish_reason="length"` e lança `RuntimeError` ao esgotar as 6 tentativas `429` em vez de gravar ou devolver o texto original em inglês.
+  - Marcadores compactos `[[N]]` e streaming SSE (`_call_chat_stream`, com fallback automático para resposta JSON não-SSE quando necessário) passaram a ser conectados em `_translate_group_compact` quando há callback `on_segment`.
+
+### 11.3. Velocidade Local (Ollama / LM Studio em GPU de 6 GB VRAM)
+- **Diagnóstico:** Na RTX 3050 (6 GB VRAM), `num_ctx=4096` fixo em todas as chamadas e lotes sem agrupamento (`preferred_group_size` baixo) ou prompts XML extensos encareciam o *prefill* e causavam trocas/pressão de memória (com ocorrência de `HTTP 500` em picos). Modelos com raciocínio embutido (como `qwen3` / modelos `_is_thinking_model`) também desperdiçavam tokens pensando em cada lote de tradução.
+- **Soluções Implementadas:**
+  - `OllamaTranslator` e `LMStudioTranslator` agora utilizam `preferred_group_size=24`, keep-alive via `_http_post`, telemetria de tokens por segundo (TPS) e suporte a `compact_format` (ativado por padrão via `build_translator` para `ollama`/`lmstudio`).
+  - `_estimate_num_ctx` em `OllamaTranslator` escala dinamicamente `num_ctx` em múltiplos de 512 entre **1536 e 4096** conforme o tamanho real do `system_prompt` e do lote, economizando VRAM em lotes curtos.
+  - Envio automático de `think: False` para modelos thinking (`_is_thinking_model`) com fallback transparente caso o servidor retorne `HTTP 400`.
+  - `_compose_system_prompt` e `_format_context_block` compartilhados eliminam XML redundante quando `compact=True`.
+
+### 11.4. Correções Estruturais de Pipeline, Contexto, QA e Interface
+- **Contexto deslizante vivo (`translator_engine.py`):** `_current_results` passa a ser atualizado incrementalmente dentro de `_on_batch_translated`, garantindo que lotes seguintes recebam as traduções reais no contexto em vez de `(ainda não traduzido)`, e fallback de tradução não grava rascunhos não traduzidos/não revisados no cache graças a `_skip_cache_cores`.
+- **Híbrido paralelo (`HybridTranslator`):** sub-lotes revisores executam em paralelo conforme `reviewer.workers`/`max_batch_chars`/`max_batch_items`, com injeção de glossário filtrado por relevância e falha rápida em erro fatal no sub-lote 0.
+- **Guard Google (`GoogleBatchTranslator`):** proteção contra `outer[0][2]` nulo em `_request_batchexecute`.
+- **Aceleração de pré-processamento (`pdf_processor.py`, `epub_processor.py`, `pipeline.py`, `job_store.py`, `chapter_runner.py`):**
+  - Nova função `extract_preview_snippet` (`extract_pdf_preview_snippet` / `extract_epub_preview_snippet`) permite gerar a prévia na UI sem extrair/rasterizar o livro inteiro.
+  - `pdf_processor` evita `get_text`/`get_pixmap` em páginas fora de `chapter_range`; `epub_processor` usa `_get_epub_spine_zip_paths` e evita reescrita DOM em capítulos fora do intervalo selecionado.
+  - `JobStore.init_units_batch` grava todas as unidades em uma única transação SQLite (`chapter_runner.run_units`).
+- **Interface Nativa (`native_app.py`):**
+  - `ProviderConfigDialog` passa a editar `max_batch_items`, `max_batch_chars`, `compact_format` e `reasoning_effort`.
+  - Cache do hash do arquivo selecionado (`_get_selected_file_hash`), atualização ao vivo do Leitor via `reader_refresh_timer` (1s) com `blockSignals` e mapeamento correto de capítulo/ícone `"queued"`, exclusão seletiva no QA com `TranslationCache.delete_many(..., preserve_manual=True)` em O(N), botão/checkbox para contexto deslizante (`context_chk`) e proteção `try/except` também em `_open_glossary_dialog` e `_start_translation`.

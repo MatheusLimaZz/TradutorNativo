@@ -11,8 +11,8 @@
 - **SO:** Windows, shell PowerShell. Caminho do projeto contém acento (`João Matheus`) → sempre use aspas em caminhos.
 - **Python:** use **somente** `.venv\Scripts\python.exe` (não existe `python` no PATH).
 - **Testes:** `.venv\Scripts\python.exe test_pipeline.py` (unittest; **pytest não está instalado**). O PowerShell mostra o stderr do unittest como "erro" (`NativeCommandError`) mesmo quando passa: confira a linha final `OK`.
-- **Build do executável:** `build_exe.bat` (PyInstaller `--onedir`, saída em `dist\TradutorNativo\`). O `.exe` usa `dist\TradutorNativo\cache.db` (cache separado do de desenvolvimento).
-- **Sem git.** Ver tarefa P.1.
+- **Build do executável:** `build_exe.bat` (PyInstaller `--onedir`, saída em `dist\TradutorNativo\`). O `.exe` empacotado armazena dados persistentes (`cache.db`, `providers.json`, `settings.json`, `translator.log`, `glossaries\`) em `%APPDATA%\TradutorNativo\` (via `app_paths.py`, com migração automática única da pasta legado) para evitar perda de cache em recompilações.
+- **Git ativo:** Repositório versionado na branch `master` (commits locais por etapa).
 
 ### Arquitetura atual
 | Arquivo | Papel |
