@@ -26,6 +26,18 @@ def list_book_units(input_path: str) -> list[dict[str, Any]]:
     return []
 
 
+def extract_preview_snippet(input_path: str, min_chars: int = 200) -> str:
+    """Quickly extract a representative paragraph (>= min_chars if available) without parsing the whole book."""
+    ext = os.path.splitext(input_path)[1].lower()
+    if ext == ".epub":
+        from epub_processor import extract_epub_preview_snippet
+        return extract_epub_preview_snippet(input_path, min_chars=min_chars)
+    if ext == ".pdf":
+        from pdf_processor import extract_pdf_preview_snippet
+        return extract_pdf_preview_snippet(input_path, min_chars=min_chars)
+    return ""
+
+
 def translate_book(
     input_path: str,
     output_path: str,

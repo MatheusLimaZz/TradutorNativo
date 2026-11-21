@@ -178,6 +178,36 @@ def list_pdf_units(input_path: str) -> list[dict[str, Any]]:
         return []
 
 
+def extract_pdf_preview_snippet(
+    input_path: str,
+    min_chars: int = 200,
+    max_pages: int = 10,
+) -> str:
+    """Fast scan of the first pages to extract a representative paragraph for preview."""
+    if not os.path.exists(input_path):
+        return ""
+    best = ""
+    doc = fitz.open(input_path)
+    try:
+        limit = min(len(doc), max(1, max_pages))
+        for page_idx in range(limit):
+            text_dict = doc[page_idx].get_text("dict", flags=fitz.TEXTFLAGS_TEXT)
+            for blk in text_dict.get("blocks", []):
+                if blk.get("type", -1) != 0:
+                    continue
+                text = _merge_lines(blk.get("lines", []))
+                clean = text.strip()
+                if not clean or not _has_alpha(clean):
+                    continue
+                if len(clean) >= min_chars:
+                    return clean
+                if len(clean) > len(best):
+                    best = clean
+    finally:
+        doc.close()
+    return best
+
+
 def translate_pdf(
     input_path: str,
     output_path: str,
@@ -200,11 +230,27 @@ def translate_pdf(
 
         units: list[Unit] = []
         page_records: list[dict] = []
+        start_r, end_r = chapter_range if chapter_range else (None, None)
 
-        # Pass 1: extract all blocks, styles, and background colors across all pages
+        # Pass 1: extract all blocks, styles, and background colors across selected pages
         for page_idx in range(total_pages):
             if cancel_check and cancel_check():
                 raise TranslationCancelled("Tradução cancelada pelo usuário.")
+
+            one_based = page_idx + 1
+            in_range = True if (start_r is None or end_r is None) else (start_r <= one_based <= end_r)
+            if not in_range:
+                units.append(
+                    Unit(index=page_idx, title=f"Página {one_based}", kind="page", texts=[])
+                )
+                page_records.append(
+                    {
+                        "page_idx": page_idx,
+                        "extracted_items": [],
+                        "all_rects": [],
+                    }
+                )
+                continue
 
             page = doc[page_idx]
             text_dict = page.get_text("dict", flags=fitz.TEXTFLAGS_TEXT)

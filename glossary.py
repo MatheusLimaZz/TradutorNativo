@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import re
-import sys
 from typing import Any, Optional
 
 
@@ -207,14 +206,8 @@ class Glossary:
 
 
 def get_book_glossary_path(book_hash: str) -> str:
-    import sys
-    base_dir = (
-        os.path.dirname(sys.executable)
-        if getattr(sys, "frozen", False)
-        else os.path.dirname(os.path.abspath(__file__))
-    )
-    gloss_dir = os.path.join(base_dir, "glossaries")
-    os.makedirs(gloss_dir, exist_ok=True)
+    from app_paths import get_glossaries_dir
+    gloss_dir = get_glossaries_dir()
     return os.path.join(gloss_dir, f"{book_hash}.json")
 
 

@@ -33,11 +33,13 @@ def run_units(
 
     unit_results: list[Optional[list[str]]] = [None] * len(units)
 
-    # 1. Initialize chapters and segments in job_store if provided
+    # 1. Initialize chapters and segments in job_store if provided (single batched transaction)
     if job_store and job_id:
-        for u in units:
-            cache_keys = [translator.cache_key_for(t) for t in u.texts]
-            job_store.init_unit(job_id, u.index, u.title, u.kind, u.texts, cache_keys)
+        unit_records = [
+            (u.index, u.title, u.kind, u.texts, [translator.cache_key_for(t) for t in u.texts])
+            for u in units
+        ]
+        job_store.init_units_batch(job_id, unit_records)
 
     # 2. Separate active units from skipped units based on chapter_range (1-based)
     included_units: list[Unit] = []

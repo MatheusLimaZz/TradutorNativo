@@ -5,20 +5,16 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import json
 import os
-import sys
 from typing import Any, Optional
+
+from app_paths import get_providers_path
 
 try:
     import keyring
 except Exception:
     keyring = None
 
-_BASE_RUNTIME_DIR = (
-    os.path.dirname(sys.executable)
-    if getattr(sys, "frozen", False)
-    else os.path.dirname(os.path.abspath(__file__))
-)
-PROVIDERS_PATH = os.path.join(_BASE_RUNTIME_DIR, "providers.json")
+PROVIDERS_PATH = get_providers_path()
 KEYRING_SERVICE = "TradutorNativo"
 
 
@@ -36,6 +32,7 @@ class ProviderProfile:
     timeout: int = 180
     is_custom: bool = False
     compact_format: bool = False
+    reasoning_effort: str = ""
 
     def get_api_key(self) -> str:
         if not keyring:
@@ -78,6 +75,7 @@ class ProviderProfile:
             timeout=int(data.get("timeout", 180)),
             is_custom=bool(data.get("is_custom", False)),
             compact_format=bool(data.get("compact_format", False)),
+            reasoning_effort=(data.get("reasoning_effort") or "").strip().lower(),
         )
 
 
@@ -89,6 +87,9 @@ DEFAULT_PROFILES: list[ProviderProfile] = [
         model="qwen2.5:7b",
         cache_namespace="ollama",
         workers=1,
+        max_batch_chars=3200,
+        max_batch_items=20,
+        compact_format=True,
     ),
     ProviderProfile(
         id="lmstudio_local",
@@ -97,6 +98,9 @@ DEFAULT_PROFILES: list[ProviderProfile] = [
         model="local-model",
         cache_namespace="lmstudio",
         workers=1,
+        max_batch_chars=3200,
+        max_batch_items=20,
+        compact_format=True,
     ),
     ProviderProfile(
         id="gemini_flash",
@@ -104,7 +108,11 @@ DEFAULT_PROFILES: list[ProviderProfile] = [
         base_url="https://generativelanguage.googleapis.com/v1beta/openai",
         model="gemini-2.5-flash",
         cache_namespace="openai:gemini-flash",
-        workers=4,
+        workers=2,
+        max_batch_chars=12000,
+        max_batch_items=50,
+        compact_format=True,
+        reasoning_effort="none",
     ),
     ProviderProfile(
         id="groq",
@@ -113,6 +121,9 @@ DEFAULT_PROFILES: list[ProviderProfile] = [
         model="llama-3.3-70b-versatile",
         cache_namespace="openai:groq",
         workers=2,
+        max_batch_chars=6000,
+        max_batch_items=30,
+        compact_format=True,
     ),
     ProviderProfile(
         id="openrouter",
@@ -121,6 +132,9 @@ DEFAULT_PROFILES: list[ProviderProfile] = [
         model="google/gemini-2.0-flash-001",
         cache_namespace="openai:openrouter",
         workers=3,
+        max_batch_chars=10000,
+        max_batch_items=40,
+        compact_format=True,
     ),
     ProviderProfile(
         id="custom",
@@ -129,14 +143,17 @@ DEFAULT_PROFILES: list[ProviderProfile] = [
         model="default",
         cache_namespace="openai:custom",
         workers=1,
+        max_batch_chars=4000,
+        max_batch_items=24,
         is_custom=True,
+        compact_format=False,
     ),
 ]
 
 
 def load_profiles() -> list[ProviderProfile]:
     """Load profiles from providers.json, merging with defaults. Never reads keys from JSON."""
-    profiles_by_id = {p.id: p for p in DEFAULT_PROFILES}
+    profiles_by_id = {p.id: ProviderProfile(**asdict(p)) for p in DEFAULT_PROFILES}
 
     if os.path.exists(PROVIDERS_PATH):
         try:

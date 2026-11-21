@@ -306,6 +306,51 @@ def _insert_bilingual_original(element: Tag, soup: BeautifulSoup) -> None:
         element.insert_before(orig_div)
 
 
+def _get_epub_spine_zip_paths(zf: zipfile.ZipFile) -> list[str]:
+    """Resolve spine-ordered HTML/XHTML archive paths inside an open EPUB ZipFile."""
+    namelist = zf.namelist()
+    opf_path = None
+    if "META-INF/container.xml" in namelist:
+        cdata = zf.read("META-INF/container.xml")
+        csoup = BeautifulSoup(cdata, "xml")
+        rf = csoup.find("rootfile")
+        if rf and rf.get("full-path"):
+            cand = rf["full-path"].strip().replace("\\", "/")
+            if cand in namelist:
+                opf_path = cand
+    if not opf_path:
+        for n in namelist:
+            if n.lower().endswith(".opf"):
+                opf_path = n
+                break
+    if not opf_path:
+        return sorted(n for n in namelist if n.lower().endswith((".xhtml", ".html", ".htm")))
+
+    opf_dir = os.path.dirname(opf_path)
+    opf_soup = BeautifulSoup(zf.read(opf_path), "xml")
+    manifest = {}
+    for item in opf_soup.find_all("item"):
+        item_id = item.get("id")
+        href = item.get("href")
+        if item_id and href:
+            manifest[item_id] = urllib.parse.unquote(href)
+
+    spine = opf_soup.find("spine")
+    spine_files: list[str] = []
+    if spine:
+        for itemref in spine.find_all("itemref"):
+            idref = itemref.get("idref")
+            if idref in manifest:
+                href = manifest[idref]
+                target_rel = os.path.normpath(os.path.join(opf_dir, href)).replace("\\", "/")
+                if target_rel in namelist and target_rel not in spine_files:
+                    spine_files.append(target_rel)
+
+    if not spine_files:
+        spine_files = sorted(n for n in namelist if n.lower().endswith((".xhtml", ".html", ".htm")))
+    return spine_files
+
+
 def list_epub_units(input_path: str) -> list[dict[str, Any]]:
     """Quickly inspect an EPUB file to list chapter units without full extraction."""
     if not os.path.exists(input_path):
@@ -313,51 +358,7 @@ def list_epub_units(input_path: str) -> list[dict[str, Any]]:
     units: list[dict[str, Any]] = []
     try:
         with zipfile.ZipFile(input_path, "r") as zf:
-            namelist = zf.namelist()
-            opf_path = None
-            if "META-INF/container.xml" in namelist:
-                cdata = zf.read("META-INF/container.xml")
-                csoup = BeautifulSoup(cdata, "xml")
-                rf = csoup.find("rootfile")
-                if rf and rf.get("full-path"):
-                    cand = rf["full-path"].strip().replace("\\", "/")
-                    if cand in namelist:
-                        opf_path = cand
-            if not opf_path:
-                for n in namelist:
-                    if n.lower().endswith(".opf"):
-                        opf_path = n
-                        break
-            if not opf_path:
-                html_files = sorted(n for n in namelist if n.lower().endswith((".xhtml", ".html", ".htm")))
-                for idx, hf in enumerate(html_files):
-                    title = os.path.splitext(os.path.basename(hf))[0]
-                    units.append({"index": idx, "title": title, "kind": "chapter"})
-                return units
-
-            opf_dir = os.path.dirname(opf_path)
-            opf_soup = BeautifulSoup(zf.read(opf_path), "xml")
-            manifest = {}
-            for item in opf_soup.find_all("item"):
-                item_id = item.get("id")
-                href = item.get("href")
-                if item_id and href:
-                    manifest[item_id] = urllib.parse.unquote(href)
-
-            spine = opf_soup.find("spine")
-            spine_files: list[str] = []
-            if spine:
-                for itemref in spine.find_all("itemref"):
-                    idref = itemref.get("idref")
-                    if idref in manifest:
-                        href = manifest[idref]
-                        target_rel = os.path.normpath(os.path.join(opf_dir, href)).replace("\\", "/")
-                        if target_rel in namelist and target_rel not in spine_files:
-                            spine_files.append(target_rel)
-
-            if not spine_files:
-                spine_files = sorted(n for n in namelist if n.lower().endswith((".xhtml", ".html", ".htm")))
-
+            spine_files = _get_epub_spine_zip_paths(zf)
             for idx, sf in enumerate(spine_files):
                 title = ""
                 try:
@@ -375,6 +376,40 @@ def list_epub_units(input_path: str) -> list[dict[str, Any]]:
     except Exception as exc:
         _log_event(f"[epub] Erro ao listar capítulos: {exc}")
     return units
+
+
+def extract_epub_preview_snippet(
+    input_path: str,
+    min_chars: int = 200,
+    max_chapters: int = 10,
+) -> str:
+    """Fast scan of the first spine chapters in an EPUB to grab a representative paragraph."""
+    if not os.path.exists(input_path):
+        return ""
+    best = ""
+    try:
+        with zipfile.ZipFile(input_path, "r") as zf:
+            spine_files = _get_epub_spine_zip_paths(zf)
+            for sf in spine_files[: max(1, max_chapters)]:
+                try:
+                    raw_bytes = zf.read(sf)
+                    soup, _xml_mode = _parse_markup(raw_bytes, sf.lower().endswith(".xhtml"))
+                    for tag in soup.find_all(BLOCK_TAGS):
+                        if not _is_leaf_translatable_block(tag):
+                            continue
+                        serialized, _tmap = protect_inline_tags(tag)
+                        clean = serialized.strip()
+                        if not clean or not _has_alpha(clean):
+                            continue
+                        if len(clean) >= min_chars:
+                            return clean
+                        if len(clean) > len(best):
+                            best = clean
+                except Exception:
+                    continue
+    except Exception as exc:
+        _log_event(f"[epub] Erro ao extrair prévia: {exc}")
+    return best
 
 
 def _read_spine_order(temp_dir: str) -> list[str]:
@@ -616,7 +651,11 @@ def translate_epub(
             progress_callback(100, 100, "Aplicando traduções e salvando capítulos...")
 
         # 4. Write translated chapters back preserving structure & inline tags
+        start_r, end_r = chapter_range if chapter_range else (None, None)
         for rec in chapter_records:
+            one_based = rec["chapter_index"] + 1
+            if start_r is not None and end_r is not None and not (start_r <= one_based <= end_r):
+                continue
             soup = rec["soup"]
             translated_slice = translated_units[rec["chapter_index"]]
             for blk, tmap, trans_txt in zip(rec["active_blocks"], rec["tag_maps"], translated_slice):

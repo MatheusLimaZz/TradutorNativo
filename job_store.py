@@ -154,6 +154,46 @@ class JobStore:
             )
             self._conn.commit()
 
+    def init_units_batch(
+        self,
+        job_id: str,
+        unit_records: list[tuple[int, str, str, list[str], list[str]]],
+    ) -> None:
+        """Initialize or update all chapter units and their segments in one SQLite transaction."""
+        if not unit_records:
+            return
+        with self._lock:
+            existing_rows = self._conn.execute(
+                "SELECT chapter, status FROM job_chapters WHERE job_id = ?",
+                (job_id,),
+            ).fetchall()
+            status_by_chapter = {int(r[0]): r[1] for r in existing_rows}
+
+            chapter_rows = []
+            segment_rows = []
+            for chapter_idx, title, kind, texts, cache_keys in unit_records:
+                current_status = status_by_chapter.get(chapter_idx, "queued")
+                chapter_rows.append((job_id, chapter_idx, title, kind, len(texts), 0, current_status))
+                for idx, (txt, ckey) in enumerate(zip(texts, cache_keys)):
+                    segment_rows.append((job_id, chapter_idx, idx, txt, ckey))
+
+            self._conn.executemany(
+                """
+                INSERT OR REPLACE INTO job_chapters (job_id, chapter, title, kind, total_segments, done_segments, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                chapter_rows,
+            )
+            if segment_rows:
+                self._conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO job_segments (job_id, chapter, idx, source_text, cache_key)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    segment_rows,
+                )
+            self._conn.commit()
+
     def set_chapter_status(
         self,
         job_id: str,

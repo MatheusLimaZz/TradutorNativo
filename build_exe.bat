@@ -18,6 +18,13 @@ echo ==================================================
   --hidden-import keyring.backends.Windows ^
   native_app.py
 
+if errorlevel 1 (
+  echo.
+  echo ERRO: Falha ao gerar pacote portavel. Verifique se o TradutorNativo.exe esta fechado.
+  if "%1" neq "--no-pause" pause
+  exit /b 1
+)
+
 if exist "build" rmdir /s /q "build"
 if exist "TradutorNativo.spec" del /f /q "TradutorNativo.spec"
 
