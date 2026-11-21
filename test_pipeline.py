@@ -14,13 +14,15 @@ import pymupdf as fitz
 from bs4 import BeautifulSoup
 
 import native_app
+from app_paths import migrate_legacy_data
 from book_analyzer import analyze_book
+from chapter_runner import Unit, run_units
 from epub_processor import protect_inline_tags, restore_inline_tags, translate_epub
 from glossary import Glossary, GlossaryEntry, load_book_glossary, save_book_glossary
 from job_store import JobStore
 from mobi_processor import find_ebook_convert, translate_mobi
 from pdf_processor import translate_pdf
-from pipeline import export_partial, translate_book
+from pipeline import export_partial, extract_preview_snippet, translate_book
 from providers import ProviderProfile
 from qa import check_segment, run_qa_batch
 from translator_engine import (
@@ -1191,25 +1193,355 @@ class BookTranslatorTests(unittest.TestCase):
             os.remove(p)
 
     def test_native_app_start_translation_flow(self) -> None:
-        """Verify native_app MainWindow can initialize and trigger translation without unhandled exceptions."""
+        """Verify native_app MainWindow initializes and triggers translation completely offline/isolated."""
         from PySide6.QtWidgets import QApplication
         from native_app import MainWindow
-        app = QApplication.instance() or QApplication([])
-        win = MainWindow()
+
+        _app = QApplication.instance() or QApplication([])
+        iso_settings = os.path.join(self.tmpdir, "ui_settings.json")
+        iso_out = os.path.join(self.tmpdir, "ui_outputs")
+        iso_gloss_dir = os.path.join(self.tmpdir, "ui_glossaries")
+        iso_db = os.path.join(self.tmpdir, "ui_cache.db")
 
         sample_epub = os.path.join(self.tmpdir, "ui_flow_test.epub")
         create_sample_epub(sample_epub)
-        win._set_input_file(sample_epub)
 
-        idx = win.engine_combo.findData("google")
-        win.engine_combo.setCurrentIndex(idx)
+        with (
+            patch.object(native_app, "SETTINGS_PATH", iso_settings),
+            patch.object(native_app, "DEFAULT_OUTPUT_DIR", iso_out),
+            patch.object(native_app, "TranslationCache", lambda: TranslationCache(iso_db)),
+            patch.object(native_app.StatusWorker, "start", lambda _s: None),
+            patch.object(native_app.TranslationWorker, "start", lambda _s: None),
+            patch("app_paths.get_glossaries_dir", return_value=iso_gloss_dir),
+        ):
+            os.makedirs(iso_gloss_dir, exist_ok=True)
+            win = MainWindow()
+            try:
+                win._set_input_file(sample_epub)
+                idx = win.engine_combo.findData("google")
+                win.engine_combo.setCurrentIndex(idx)
+                win._start_translation()
+                self.assertIsNotNone(win.trans_worker)
+                self.assertEqual(win.trans_worker.settings["engine"], "google")
+                self.assertTrue(win.trans_worker.output_path.startswith(os.path.abspath(iso_out)))
+            finally:
+                win.ui_update_timer.stop()
+                win.reader_refresh_timer.stop()
+                win.close()
 
-        # Call _start_translation and verify worker initializes
-        win._start_translation()
-        self.assertIsNotNone(win.trans_worker)
-        # Cancel worker to clean up gracefully
-        win.trans_worker.request_cancel()
-        win.trans_worker.wait(2000)
+    def test_app_paths_migration(self) -> None:
+        """Legacy files migrate once into target_dir without overwriting existing data or pairing stale WAL."""
+        legacy = os.path.join(self.tmpdir, "legacy")
+        target = os.path.join(self.tmpdir, "target")
+        os.makedirs(os.path.join(legacy, "glossaries"), exist_ok=True)
+        os.makedirs(target, exist_ok=True)
+
+        with open(os.path.join(legacy, "cache.db"), "wb") as f:
+            f.write(b"LEGACY_DB")
+        with open(os.path.join(legacy, "cache.db-wal"), "wb") as f:
+            f.write(b"LEGACY_WAL")
+        with open(os.path.join(legacy, "providers.json"), "w", encoding="utf-8") as f:
+            f.write('[{"id": "gemini_flash"}]')
+        with open(os.path.join(legacy, "settings.json"), "w", encoding="utf-8") as f:
+            f.write('{"output_dir": "D:/Books"}')
+        with open(os.path.join(legacy, "glossaries", "abc.json"), "w", encoding="utf-8") as f:
+            f.write("{}")
+
+        # Pre-existing target providers.json must NOT be overwritten
+        with open(os.path.join(target, "providers.json"), "w", encoding="utf-8") as f:
+            f.write('[{"id": "existing"}]')
+
+        migrated = migrate_legacy_data(legacy, target)
+        self.assertIn("cache.db", migrated)
+        self.assertIn("cache.db-wal", migrated)
+        self.assertIn("settings.json", migrated)
+        self.assertIn("glossaries", migrated)
+        self.assertNotIn("providers.json", migrated)
+        with open(os.path.join(target, "providers.json"), encoding="utf-8") as f:
+            self.assertIn("existing", f.read())
+
+        # Re-running migration after target cache.db exists must do nothing
+        migrated2 = migrate_legacy_data(legacy, target)
+        self.assertEqual(migrated2, [])
+
+    def test_openai_preferred_group_size_and_workers(self) -> None:
+        """OpenAICompatibleTranslator groups short chapters up to max_batch_items * workers and runs workers in parallel."""
+        tr = OpenAICompatibleTranslator(
+            base_url="https://api.example.com/v1",
+            api_key="k",
+            model="fast-model",
+            workers=2,
+            max_batch_items=5,
+            max_batch_chars=10000,
+            compact_format=True,
+            cache=self.cache,
+        )
+        self.assertEqual(tr.preferred_group_size, 10)
+
+        units = [Unit(index=i, title=f"P{i}", kind="page", texts=[f"Sentence {i}."]) for i in range(10)]
+        batch_call_sizes = []
+        http_calls = []
+
+        orig_tb = tr.translate_batch
+
+        def spy_tb(texts, **kwargs):
+            batch_call_sizes.append(len(texts))
+            return orig_tb(texts, **kwargs)
+
+        def fake_post(url, headers=None, json=None, timeout=None, **_kw):
+            content = json["messages"][1]["content"]
+            import re as _re
+            ids = _re.findall(r"\[\[(\d+)\]\][ \t]*([^\n\r]*)", content)
+            http_calls.append(len(ids))
+            out_text = "\n".join(f"[[{idx}]] Trad {txt}" for idx, txt in ids)
+
+            class _Resp:
+                status_code = 200
+                def raise_for_status(self): pass
+                def json(self):
+                    return {"choices": [{"message": {"content": out_text}}]}
+
+            return _Resp()
+
+        with patch.object(tr, "translate_batch", side_effect=spy_tb):
+            with patch("requests.post", side_effect=fake_post):
+                out = run_units(units, tr)
+
+        self.assertEqual(batch_call_sizes, [10])
+        self.assertEqual(sorted(http_calls), [5, 5])
+        self.assertEqual([u[0] for u in out], [f"Trad Sentence {i}." for i in range(10)])
+
+    def test_openai_429_retry_delay_and_no_silent_passthrough(self) -> None:
+        """Exhausting 429 retries raises RuntimeError cleanly (reading JSON retryDelay) instead of returning English."""
+        tr = OpenAICompatibleTranslator(
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+            api_key="test",
+            model="gemini-3.5-flash-lite",
+            workers=1,
+            max_batch_items=5,
+            cache=self.cache,
+        )
+        call_count = [0]
+
+        class _Resp429:
+            status_code = 429
+            headers = {}
+            text = '{"error": {"details": [{"retryDelay": "2.5s"}]}}'
+
+            def raise_for_status(self):
+                import requests as _rq
+                raise _rq.HTTPError("429")
+
+        sleep_calls = []
+
+        def fake_post(*args, **kwargs):
+            call_count[0] += 1
+            return _Resp429()
+
+        with (
+            patch("requests.post", side_effect=fake_post),
+            patch("time.sleep", side_effect=lambda s: sleep_calls.append(s)),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                tr.translate_batch(["Sentence one.", "Sentence two.", "Sentence three."])
+
+        self.assertIn("429", str(ctx.exception))
+        # Fails directly without exploding into 3x _translate_single calls per paragraph
+        self.assertEqual(call_count[0], 7)  # 1 initial + 6 retries
+        self.assertTrue(all(abs(s - 2.5) < 0.01 for s in sleep_calls))
+
+    def test_openai_reasoning_effort_and_400_fallback(self) -> None:
+        """Sends reasoning_effort='none' when set and cleanly strips it forever after HTTP 400."""
+        tr = OpenAICompatibleTranslator(
+            base_url="https://api.example.com/v1",
+            model="gemini-2.5-flash",
+            reasoning_effort="none",
+            compact_format=True,
+            cache=self.cache,
+        )
+        seen_payloads = []
+
+        def fake_post(url, headers=None, json=None, timeout=None, **_kw):
+            seen_payloads.append(dict(json))
+            if len(seen_payloads) == 1:
+                class _R400:
+                    status_code = 400
+                    text = "Unknown field reasoning_effort"
+                    def raise_for_status(self): pass
+                return _R400()
+
+            content = json["messages"][1]["content"]
+            import re as _re
+            ids = _re.findall(r"\[\[(\d+)\]\][ \t]*([^\n\r]*)", content)
+            out_text = "\n".join(f"[[{i}]] OK {t}" for i, t in ids)
+
+            class _R200:
+                status_code = 200
+                def raise_for_status(self): pass
+                def json(self):
+                    return {"choices": [{"message": {"content": out_text}}]}
+            return _R200()
+
+        with patch("requests.post", side_effect=fake_post):
+            res1 = tr.translate_batch(["First line."])
+            res2 = tr.translate_batch(["Second line."])
+
+        self.assertEqual(res1, ["OK First line."])
+        self.assertEqual(res2, ["OK Second line."])
+        self.assertEqual(seen_payloads[0].get("reasoning_effort"), "none")
+        self.assertNotIn("reasoning_effort", seen_payloads[1])
+        self.assertNotIn("reasoning_effort", seen_payloads[2])
+
+    def test_ollama_dynamic_num_ctx_and_think_false(self) -> None:
+        """OllamaTranslator scales num_ctx below 4096 for small batches and disables thinking on qwen3 models."""
+        ol = OllamaTranslator(model="qwen3:4b", compact_format=True, cache=self.cache)
+        seen_payloads = []
+
+        def fake_post(url, json=None, timeout=None):
+            seen_payloads.append(dict(json))
+            if len(seen_payloads) == 1:
+                class _R400:
+                    status_code = 400
+                    def raise_for_status(self): pass
+                return _R400()
+
+            class _R200:
+                status_code = 200
+                def raise_for_status(self): pass
+                def json(self):
+                    return {
+                        "eval_count": 20,
+                        "eval_duration": 500_000_000,
+                        "message": {"content": "[[0]] Olá mundo."},
+                    }
+            return _R200()
+
+        with patch("translator_engine.requests.post", side_effect=fake_post):
+            out = ol.translate_batch(["Hello world."])
+
+        self.assertEqual(out, ["Olá mundo."])
+        self.assertEqual(seen_payloads[0].get("think"), False)
+        self.assertNotIn("think", seen_payloads[1])
+        ctx = seen_payloads[0]["options"]["num_ctx"]
+        self.assertGreaterEqual(ctx, 1536)
+        self.assertLess(ctx, 4096)
+        self.assertEqual(ctx % 512, 0)
+
+    def test_hybrid_parallel_glossary_and_fallback_not_cached(self) -> None:
+        """HybridTranslator injects glossary, runs sub-batches in parallel, and never caches fallback drafts."""
+        profile = ProviderProfile(
+            id="rev-par",
+            name="Rev",
+            base_url="http://mock-rev/v1",
+            model="rev-model",
+            workers=2,
+            max_batch_items=2,
+            max_batch_chars=2000,
+            cache_namespace="rev",
+        )
+        gloss = Glossary(entries=[GlossaryEntry(source="Golden Bell", target="Golden Bell", strategy="keep")])
+        ht = HybridTranslator(reviewer_profile=profile, glossary=gloss, cache=self.cache)
+        seen_system_prompts = []
+
+        def fake_call_chat(sys_p, user_p, cancel_check=None):
+            seen_system_prompts.append(sys_p)
+            import re as _re
+            segs = _re.findall(r'<seg id="(\d+)">([\s\S]*?)</seg>', user_p)
+            if any("FAIL_SUBBATCH" in body for _, body in segs):
+                raise Exception("Transient timeout on subbatch 2")
+            return "".join(f'<seg id="{idx}">Revisado {idx}</seg>' for idx, _ in segs)
+
+        inputs = ["Golden Bell 1", "Golden Bell 2", "FAIL_SUBBATCH 3", "FAIL_SUBBATCH 4"]
+        drafts = ["Rascunho 1", "Rascunho 2", "Rascunho 3", "Rascunho 4"]
+
+        with (
+            patch.object(ht.google, "translate_batch", return_value=drafts),
+            patch.object(ht.reviewer, "_call_chat", side_effect=fake_call_chat),
+        ):
+            out = ht.translate_batch(inputs)
+
+        self.assertEqual(out, ["Revisado 0", "Revisado 1", "Rascunho 3", "Rascunho 4"])
+        self.assertTrue(any("Golden Bell" in sp for sp in seen_system_prompts))
+        self.assertIsNotNone(self.cache.get(ht.cache_key_for("Golden Bell 1")))
+        self.assertIsNone(self.cache.get(ht.cache_key_for("FAIL_SUBBATCH 3")))
+
+    def test_delete_many_preserves_manual(self) -> None:
+        """QA delete_many(preserve_manual=True) deletes automated rows but preserves manual=1 rows."""
+        self.cache.set("k_man", "src1", "manual translation", manual=1)
+        self.cache.set("k_auto", "src2", "auto translation", manual=0)
+        self.cache.delete_many(["k_man", "k_auto"], preserve_manual=True)
+        self.assertEqual(self.cache.get("k_man"), "manual translation")
+        self.assertIsNone(self.cache.get("k_auto"))
+
+    def test_extract_preview_snippet_and_job_store_batch(self) -> None:
+        """extract_preview_snippet grabs fast snippet on EPUB/PDF; init_units_batch writes atomically."""
+        in_epub = os.path.join(self.tmpdir, "prev.epub")
+        create_sample_epub(in_epub)
+        snip_epub = extract_preview_snippet(in_epub, min_chars=20)
+        self.assertGreaterEqual(len(snip_epub), 20)
+
+        in_pdf = os.path.join(self.tmpdir, "prev.pdf")
+        create_sample_pdf(in_pdf)
+        snip_pdf = extract_preview_snippet(in_pdf, min_chars=15)
+        self.assertGreaterEqual(len(snip_pdf), 15)
+
+        js = JobStore(self.cache.db_path)
+        jid = js.create_or_resume_job("bh", in_epub, "out.epub", "mock", "m", "en", "pt", 2)
+        js.init_units_batch(
+            jid,
+            [
+                (0, "Cap 1", "chapter", ["A", "B"], ["kA", "kB"]),
+                (1, "Cap 2", "chapter", ["C"], ["kC"]),
+            ],
+        )
+        js.set_chapter_status(jid, 0, "done", 2)
+        # Re-initializing must preserve done status for chapter 0
+        js.init_units_batch(
+            jid,
+            [
+                (0, "Cap 1", "chapter", ["A", "B"], ["kA", "kB"]),
+                (1, "Cap 2", "chapter", ["C"], ["kC"]),
+            ],
+        )
+        chaps = js.get_chapters(jid)
+        self.assertEqual([c["status"] for c in chaps], ["done", "queued"])
+        self.assertEqual(len(js.get_all_segments(jid)), 3)
+
+    def test_sliding_context_receives_live_translations(self) -> None:
+        """Subsequent batches see real prior translations in sliding context instead of '(ainda não traduzido)'."""
+        tr = OpenAICompatibleTranslator(
+            base_url="http://localhost:11434/v1",
+            model="ctx-model",
+            workers=1,
+            max_batch_items=1,
+            use_context=True,
+            cache=self.cache,
+        )
+        captured_user_prompts = []
+
+        def fake_post(url, headers=None, json=None, timeout=None, **_kw):
+            u_prompt = json["messages"][1]["content"]
+            captured_user_prompts.append(u_prompt)
+            import re as _re
+            m = _re.search(r'<seg id="0">([\s\S]*?)</seg>', u_prompt)
+            txt = m.group(1) if m else ""
+
+            class _Resp:
+                status_code = 200
+                def raise_for_status(self): pass
+                def json(self):
+                    return {"choices": [{"message": {"content": f'<seg id="0">PT({txt})</seg>'}}]}
+            return _Resp()
+
+        with patch("requests.post", side_effect=fake_post):
+            out = tr.translate_batch(["Alpha line.", "Beta line.", "Gamma line."])
+
+        self.assertEqual(out, ["PT(Alpha line.)", "PT(Beta line.)", "PT(Gamma line.)"])
+        self.assertEqual(len(captured_user_prompts), 3)
+        self.assertIn("PT(Alpha line.)", captured_user_prompts[1])
+        self.assertIn("PT(Alpha line.)", captured_user_prompts[2])
+        self.assertIn("PT(Beta line.)", captured_user_prompts[2])
+        self.assertNotIn("(ainda não traduzido)", captured_user_prompts[2])
 
 
 if __name__ == "__main__":
