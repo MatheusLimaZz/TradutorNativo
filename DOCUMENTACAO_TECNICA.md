@@ -146,7 +146,7 @@ Comando para rodar:
 .venv\Scripts\python.exe test_pipeline.py
 ```
 
-### 5.2. Testes Cobertos (41 testes ao todo):
+### 5.2. Testes Cobertos (47 testes ao todo + suíte `smoke_test.py`):
 1. `test_epub_spine_order`: Valida que o EPUB traduz na ordem exata definida no `<spine>` do OPF, e não na ordem alfabética dos arquivos.
 2. `test_epub_translation_and_bilingual`: Valida tradução estrutural e modo bilíngue de EPUB.
 3. `test_glossary_backward_compatibility_empty`: Garante que, sem glossário, o hash SHA-256 gerado é byte a byte idêntico ao histórico do aplicativo.
@@ -188,6 +188,12 @@ Comando para rodar:
 39. `test_delete_many_preserves_manual`: Valida exclusão em massa no cache via `delete_many(..., preserve_manual=True)` mantendo entradas `manual=1`.
 40. `test_extract_preview_snippet_and_job_store_batch`: Valida extração rápida para prévia em EPUB/PDF e criação atômica via `JobStore.init_units_batch`.
 41. `test_sliding_context_receives_live_translations`: Valida que lotes subsequentes recebem traduções reais no contexto deslizante em vez de `(ainda não traduzido)`.
+42. `test_multiline_compact_and_partial_recovery`: Valida parsing compacto `[[N]]` com múltiplos saltos de linha e recuperação parcial reenviando apenas os índices ausentes.
+43. `test_reasoning_effort_unsupported_cached_globally`: Valida o cache global por `(base_url, model)` impedindo repetição de erros HTTP 400 de `reasoning_effort` entre múltiplas instâncias.
+44. `test_should_cache_short_proper_names`: Valida que nomes próprios curtos e onomatopeias idênticas ao original são salvos no cache sem liberar frases longas não traduzidas.
+45. `test_job_store_get_segments_by_status_excludes_skipped`: Valida que `JobStore.get_segments_by_status` exclui capítulos com status `"skipped"` das consultas de QA.
+46. `test_section_classifier_and_skip_non_narrative`: Valida classificação semântica OPF/TOC/headings e preservação intacta de capa/ficha/apêndice com `skip_non_narrative=True`.
+47. `test_unified_local_provider_routing`: Valida o roteamento do motor unificado `"local_llm"` entre `OllamaTranslator` (com `num_ctx` dinâmico) e `OpenAICompatibleTranslator`.
 
 ### 5.3. Validação do Executável Portável
 Para compilar e gerar a pasta portável:
@@ -340,13 +346,14 @@ Saída verificada em: `dist\TradutorNativo\TradutorNativo.exe` (executável gera
 
 ## 9. Sumário de Execução e Status do Projeto
 
-Todas as fases planejadas no [PLANO_EXECUCAO.md](PLANO_EXECUCAO.md) (Fases 0–3 e o ciclo de otimização estrutural/velocidade) foram concluídas, testadas e compiladas:
+Todas as fases planejadas no [PLANO_EXECUCAO.md](PLANO_EXECUCAO.md) (Fases 0–4 e os ciclos de otimização estrutural/velocidade) foram concluídas, testadas e compiladas:
 - **Fase 0 (Fundação):** ✅ Concluída (Ordem pelo OPF spine, JobStore sequencial, glossário estruturado isolado por termos, seletor de capítulos).
 - **Fase 1 (Ganhos Rápidos):** ✅ Concluída (OpenAICompatibleTranslator, cofre seguro via Windows Credential Vault, prévia de 1 parágrafo, pós-processamento editorial PT-BR com travessões, proteção de nomes `⟦ZQX{n}⟧` e backoff adaptativo 429 no Google).
 - **Fase 2 (Qualidade):** ✅ Concluída (Analisador estatístico < 2s, classificação com IA, painel visual de termos, glossários por série, contexto deslizante entre lotes, QA automático com botão de retradução pontual, motor híbrido Google + Revisão IA).
-- **Fase 3 (UX ao Vivo):** ✅ Concluída (CacheOnlyTranslator, exportação parcial instantânea, Leitor ao Vivo em duas abas, edição manual protegida `manual=1`, marcadores compactos `[[N]]` com streaming SSE, buffer desacoplado com timer de 100ms e limite de 5.000 linhas).
-- **Ciclo de Velocidade & Estabilidade (Seção 11):** ✅ Concluído (Persistência segura em `%APPDATA%\TradutorNativo`, agrupamento paralelo real para IA local/nuvem, calibração anti-429 para Gemini Flash, `num_ctx` dinâmico + `think=False` no Ollama, contexto deslizante ao vivo e correções de UI/pipeline).
-- **Suíte de Testes:** 41 testes passando em ~5–6 segundos (100% offline, 0 falhas).
+- **Fase 3 (UX ao Vivo):** ✅ Concluída (CacheOnlyTranslator, exportação parcial assíncrona, Leitor ao Vivo em duas abas, edição manual protegida `manual=1`, marcadores compactos `[[N]]` com streaming SSE e recuperação parcial, buffer desacoplado com timer de 100ms e limite de 5.000 linhas).
+- **Fase 4 (Semântica de Capítulos):** ✅ Concluída (`section_classifier.py`, extração OPF `<guide>`/`<manifest>` + NCX/EPUB3 `nav.xhtml`, número/título real, seletor semântico de intervalo, checkbox `Pular não narrativos`, ícones semânticos no Leitor ao Vivo e suporte a Bookmarks/Outline em PDF).
+- **Ciclos de Velocidade, Provedores Locais Unificados & Estabilidade (Seções 11–12):** ✅ Concluídos.
+- **Suíte de Testes:** 47 testes unitários passando + `smoke_test.py` (14 pipelines offline E2E passando, 0 falhas).
 - **Executável Final:** Compilado em `dist\TradutorNativo\TradutorNativo.exe`.
 
 ---
@@ -445,3 +452,29 @@ Análise dos logs reais de execução (`translator.log` em conjunto com `provide
 - **Interface Nativa (`native_app.py`):**
   - `ProviderConfigDialog` passa a editar `max_batch_items`, `max_batch_chars`, `compact_format` e `reasoning_effort`.
   - Cache do hash do arquivo selecionado (`_get_selected_file_hash`), atualização ao vivo do Leitor via `reader_refresh_timer` (1s) com `blockSignals` e mapeamento correto de capítulo/ícone `"queued"`, exclusão seletiva no QA com `TranslationCache.delete_many(..., preserve_manual=True)` em O(N), botão/checkbox para contexto deslizante (`context_chk`) e proteção `try/except` também em `_open_glossary_dialog` e `_start_translation`.
+
+---
+
+## 12. Auditoria de Execução Real, Unificação de Provedores Locais e Fase 4 (Semântica de Capítulos)
+
+### 12.1. Diagnósticos e Correções a Partir da Execução Real (`The Mirror Legacy Vol. 6`)
+A auditoria do log e banco `%APPDATA%\TradutorNativo\` após tradução real de 51 capítulos (5.478 segmentos, zero vazamento de marcadores `[[N]]` / `<seg>`) revelou seis pontos estruturais corrigidos:
+- **Reenvio repetido de `reasoning_effort` não suportado:** Adicionado cache em módulo (`_UNSUPPORTED_REASONING_MODELS` protegido por `_REASONING_LOCK` por par `(base_url, model)`) evitando um HTTP 400 extra a cada capítulo/instância quando o provedor não aceita `reasoning_effort`.
+- **Bissecção desnecessária e segmentos multilinha no modo compacto:** Criados `_find_compact_markers`, `_parse_compact_response` (preserva blocos multilinha e `[[N]]\nTexto`) e `_finalize_compact_group` (quando pelo menos `max(2, len // 2)` marcadores são válidos, preserva os válidos e retraduz **apenas** os índices ausentes).
+- **Nombres próprios/onomatopeias curtas sem cache:** Ajustado `_should_cache` para aceitar strings idênticas curtas (`len(src) <= 15` ou `len(src) <= 30 and len(src.split()) <= 3`, como `“Helian Wumeng.”` e `“Clang… clang… clang…”`), mantendo bloqueio para frases longas não traduzidas.
+- **Robustez SSE (`_call_chat_stream`):** Passou a aceitar `data:` com ou sem espaço e registrar `finish_reason="length"` em respostas em streaming.
+- **Ruído no log ao exportar parcial:** `BaseTranslator.translate_batch` passou a omitir logs quando `isinstance(self, CacheOnlyTranslator)`.
+- **QA em livros parciais (`job_store.py` / `native_app.py`):** Adicionado `JobStore.get_segments_by_status(job_id, ("done",))` para o QA validar apenas capítulos realmente traduzidos sem acusar capítulos `skipped` como vazios.
+
+### 12.2. Unificação dos Provedores Locais (`providers.py`, `translator_engine.py`, `native_app.py`)
+- Consolidada a barra de status local em um único indicador (`lbl_local_ai_badge`) alimentado por `discover_local_servers()` em paralelo (`Ollama`, `LM Studio` e portas `/v1` `11434, 1234, 8080, 1337`).
+- Seletor principal enxugado para 4 opções sem redundância: `google`, `openai_compat`, `local_llm` (unificando Ollama Local, LM Studio Local e servidores `/v1` locais com seletor rápido de modelo) e `hybrid`.
+- `build_translator` roteia `local_llm` via `is_ollama_profile(profile)` para `OllamaTranslator` (mantendo `_estimate_num_ctx` dinâmico e `think: False`) ou para `OpenAICompatibleTranslator`.
+
+### 12.3. Fase 4 — Classificação Semântica de Capítulos (`section_classifier.py`) e Melhorias de UX
+- Novo módulo [section_classifier.py](section_classifier.py) com leitura de `<guide>`/`<manifest>` do OPF, TOC (`toc.ncx` e EPUB3 `nav.xhtml`), heurísticas de nome de arquivo/título/conteúdo e extração multilíngue de número de capítulo (árabe, romano e por extenso).
+- [job_store.py](job_store.py) ganhou coluna `section_type` em `job_chapters`; [chapter_runner.py](chapter_runner.py) ganhou `is_unit_included(..., skip_non_narrative=...)`; [epub_processor.py](epub_processor.py) usa `classify_epub_section`; [pdf_processor.py](pdf_processor.py) enriquece páginas com Outline/Bookmarks (`doc.get_toc()`).
+- Interface em [native_app.py](native_app.py): seletores semânticos `combo_range_start`/`combo_range_end`, checkbox persistente `chk_skip_non_narrative`, ícones semânticos no Leitor ao Vivo, exportação parcial assíncrona via `PartialExportWorker`, classificação de termos usando perfil ativo em `BookGlossaryDialog` e oferta de retradução ao salvar glossário alterado.
+
+### 12.4. Suíte Smoke E2E (`smoke_test.py`)
+- Criado [smoke_test.py](smoke_test.py) executando 14 pipelines offline completos (`EPUB` e `PDF` para `google`, `ollama`, `lmstudio`, `local_llm [ollama_local]`, `local_llm [lmstudio_local]`, `openai_compat` e `hybrid`) via `TranslationWorker.run()`.

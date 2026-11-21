@@ -379,8 +379,8 @@ Ao final de **cada fase**:
 | T3.3 Edição rápida | ✅ |
 | T3.4 `[[N]]` + streaming | ✅ |
 | T3.5 Buffer de UI | ✅ |
-| T4.1 Classificador semântico de seções (Capa, Sumário, Capítulo) | ⬜ |
-| T4.2 Extrator do número e título real de capítulo | ⬜ |
-| T4.3 Seletor semântico de intervalo | ⬜ |
-| T4.4 Exibição semântica no Leitor ao Vivo | ⬜ |
+| T4.1 Classificador semântico de seções (Capa, Sumário, Capítulo) | ✅ |
+| T4.2 Extrator do número e título real de capítulo | ✅ |
+| T4.3 Seletor semântico de intervalo | ✅ |
+| T4.4 Exibição semântica no Leitor ao Vivo | ✅ |
 | ✅ (já feito) Espaço após pontuação e aspas no Google | ✅ |
