@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import os
+import posixpath
 import re
 import shutil
 import tempfile
@@ -294,6 +295,160 @@ def _serialize_markup(soup: BeautifulSoup, is_xml_mode: bool) -> bytes:
     if is_xml_mode:
         return str(soup).encode("utf-8")
     return soup.encode("utf-8")
+
+
+_HEAD_ONLY_TAGS = frozenset({"title", "meta", "link", "style", "base"})
+
+
+def _ensure_valid_xhtml_structure(soup: BeautifulSoup, is_xml_mode: bool = True) -> bool:
+    """Repair malformed XHTML chapters missing <head> and/or <body> so strict EPUB readers render them.
+
+    Returns True if structural repairs were applied, False if the document already had <head> and <body>.
+    """
+    html_tag = soup.find("html")
+    repaired = False
+    if html_tag is None:
+        html_tag = soup.new_tag("html")
+        if is_xml_mode:
+            html_tag["xmlns"] = "http://www.w3.org/1999/xhtml"
+        for child in list(soup.contents):
+            if isinstance(child, Tag) or (type(child) is NavigableString and child.strip()):
+                html_tag.append(child.extract())
+        soup.append(html_tag)
+        repaired = True
+    elif is_xml_mode and not html_tag.get("xmlns"):
+        html_tag["xmlns"] = "http://www.w3.org/1999/xhtml"
+
+    head_tag = html_tag.find("head")
+    body_tag = html_tag.find("body")
+    if head_tag is not None and body_tag is not None and not repaired:
+        return False
+
+    loose_children = [
+        ch
+        for ch in list(html_tag.contents)
+        if ch is not head_tag and ch is not body_tag
+    ]
+
+    if head_tag is None:
+        head_tag = soup.new_tag("head")
+        repaired = True
+    if body_tag is None:
+        body_tag = soup.new_tag("body")
+        repaired = True
+
+    for ch in loose_children:
+        if isinstance(ch, Tag) and (ch.name or "").lower() in _HEAD_ONLY_TAGS:
+            head_tag.append(ch.extract())
+        elif isinstance(ch, Tag) or (type(ch) is NavigableString and ch.strip()):
+            body_tag.append(ch.extract())
+
+    # Ensure <head> precedes <body> inside <html>
+    if head_tag.parent is html_tag:
+        head_tag.extract()
+    if body_tag.parent is html_tag:
+        body_tag.extract()
+    html_tag.insert(0, head_tag)
+    html_tag.append(body_tag)
+    return repaired
+
+
+def _repair_empty_ncx_from_nav(
+    ncx_records: list[dict],
+    temp_dir: str,
+    opf_soup: Optional[BeautifulSoup],
+    opf_dir: str,
+) -> None:
+    """Populate empty toc.ncx <navMap/> entries from EPUB3 nav.xhtml links when available."""
+    if not ncx_records:
+        return
+
+    empty_recs = [
+        rec for rec in ncx_records
+        if rec["soup"].find("navMap") is not None and not rec["soup"].find("navMap").find("navPoint")
+    ]
+    if not empty_recs:
+        return
+
+    nav_full = None
+    if opf_soup is not None:
+        opf_posix = (opf_dir or "").replace("\\", "/").strip("/")
+        for item in opf_soup.find_all("item"):
+            href = item.get("href") or ""
+            props = (item.get("properties") or "").lower().split()
+            if "nav" in props and href:
+                clean_href = urllib.parse.unquote(href.split("#")[0]).replace("\\", "/").strip()
+                norm = posixpath.normpath(posixpath.join(opf_posix, clean_href) if opf_posix else clean_href).lstrip("./")
+                cand = os.path.join(temp_dir, norm.replace("/", os.sep))
+                if os.path.isfile(cand):
+                    nav_full = cand
+                    break
+
+    if not nav_full:
+        for root, _dirs, files in os.walk(temp_dir):
+            for fname in sorted(files):
+                if fname.lower() == "nav.xhtml":
+                    nav_full = os.path.join(root, fname)
+                    break
+            if nav_full:
+                break
+
+    if not nav_full or not os.path.isfile(nav_full):
+        return
+
+    nav_rel = os.path.relpath(nav_full, temp_dir).replace("\\", "/")
+    nav_dir = posixpath.dirname(nav_rel)
+    with open(nav_full, "rb") as f:
+        nav_soup = BeautifulSoup(f.read().decode("utf-8", errors="replace"), "html.parser")
+
+    nav_el = None
+    for cand_nav in nav_soup.find_all("nav"):
+        etype = (cand_nav.get("epub:type") or cand_nav.get("type") or cand_nav.get("role") or "").lower()
+        if "toc" in etype or "doc-toc" in etype:
+            nav_el = cand_nav
+            break
+    if nav_el is None:
+        nav_el = nav_soup.find("nav")
+    if nav_el is None:
+        return
+
+    links: list[tuple[str, str]] = []
+    for a in nav_el.find_all("a", href=True):
+        href = (a["href"] or "").strip()
+        label = re.sub(r"\s+", " ", a.get_text(" ", strip=True)).strip()
+        if href and label:
+            links.append((href, label))
+    if not links:
+        return
+
+    for rec in empty_recs:
+        soup = rec["soup"]
+        nav_map = soup.find("navMap")
+        if nav_map is None:
+            continue
+        ncx_rel = os.path.relpath(rec["fpath"], temp_dir).replace("\\", "/")
+        ncx_dir = posixpath.dirname(ncx_rel)
+
+        for idx, (href, label) in enumerate(links, 1):
+            base_part, frag = (href.split("#", 1) + [""])[:2]
+            decoded_base = urllib.parse.unquote(base_part).replace("\\", "/")
+            joined = posixpath.normpath(posixpath.join(nav_dir, decoded_base) if nav_dir else decoded_base)
+            rel_to_ncx = posixpath.relpath(joined, ncx_dir or ".") if ncx_dir else joined
+            if frag:
+                rel_to_ncx = f"{rel_to_ncx}#{frag}"
+
+            np_tag = soup.new_tag("navPoint", attrs={"id": f"np-{idx}", "playOrder": str(idx)})
+            nl_tag = soup.new_tag("navLabel")
+            txt_tag = soup.new_tag("text")
+            txt_tag.string = label
+            nl_tag.append(txt_tag)
+            content_tag = soup.new_tag("content", attrs={"src": rel_to_ncx})
+            np_tag.append(nl_tag)
+            np_tag.append(content_tag)
+            nav_map.append(np_tag)
+
+        with open(rec["fpath"], "wb") as f:
+            f.write(str(soup).encode("utf-8"))
 
 
 def _insert_bilingual_original(element: Tag, soup: BeautifulSoup) -> None:
@@ -721,13 +876,16 @@ def translate_epub(
         # 4. Write translated chapters back preserving structure & inline tags
         for rec in chapter_records:
             unit_obj = units[rec["chapter_index"]]
+            soup = rec["soup"]
             if not is_unit_included(
                 unit_obj,
                 chapter_range=chapter_range,
                 skip_non_narrative=skip_non_narrative,
             ):
+                if _ensure_valid_xhtml_structure(soup, is_xml_mode=rec["xml_mode"]):
+                    with open(rec["fpath"], "wb") as f:
+                        f.write(_serialize_markup(soup, rec["xml_mode"]))
                 continue
-            soup = rec["soup"]
             translated_slice = translated_units[rec["chapter_index"]]
             for blk, tmap, trans_txt in zip(rec["active_blocks"], rec["tag_maps"], translated_slice):
                 if bilingual:
@@ -752,6 +910,7 @@ def translate_epub(
                     for node in restore_inline_tags(blk, trans_txt, tmap, soup):
                         blk.append(node)
 
+            _ensure_valid_xhtml_structure(soup, is_xml_mode=rec["xml_mode"])
             html_tag = soup.find("html")
             if html_tag and (html_tag.has_attr("lang") or html_tag.has_attr("xml:lang")):
                 if html_tag.has_attr("lang"):
@@ -762,7 +921,7 @@ def translate_epub(
             with open(rec["fpath"], "wb") as f:
                 f.write(_serialize_markup(soup, rec["xml_mode"]))
 
-        # 5. Write translated NCX TOC labels
+        # 5. Write translated NCX TOC labels (and reconstruct empty <navMap/> from nav.xhtml if needed)
         if (
             ncx_texts
             and len(translated_units) > toc_unit_idx
@@ -782,6 +941,7 @@ def translate_epub(
                     txt_tag.string = trans_val
                 with open(rec["fpath"], "wb") as f:
                     f.write(str(rec["soup"]).encode("utf-8"))
+        _repair_empty_ncx_from_nav(ncx_records, temp_dir, opf_soup_main, opf_dir_main)
 
         # 6. Update OPF language metadata
         for fpath in opf_files:

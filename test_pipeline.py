@@ -1779,6 +1779,97 @@ class BookTranslatorTests(unittest.TestCase):
         self.assertEqual(tr_lm.engine_name, "lmstudio")
         self.assertEqual(tr_lm.max_batch_items, 20)
 
+    def test_epub_repairs_missing_head_body_and_empty_ncx(self) -> None:
+        """Malformed chapters lacking <head>/<body> and empty toc.ncx <navMap/> are repaired in full and partial runs."""
+        from lxml import etree as _etree
+
+        in_epub = os.path.join(self.tmpdir, "malformed_webnovel.epub")
+        out_full = os.path.join(self.tmpdir, "repaired_full.epub")
+        out_part = os.path.join(self.tmpdir, "repaired_part.epub")
+
+        container_xml = (
+            '<?xml version="1.0"?>'
+            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+            '</container>'
+        )
+        opf_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<package xmlns="http://www.idpf.org/opf" version="3.0" unique-identifier="BookId">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Malformed</dc:title><dc:language>en</dc:language></metadata>'
+            '<manifest>'
+            '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+            '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>'
+            '<item id="c1" href="Chapter-001.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="c2" href="Chapter-002.xhtml" media-type="application/xhtml+xml"/>'
+            '</manifest>'
+            '<spine toc="ncx"><itemref idref="c1"/><itemref idref="c2"/></spine>'
+            '</package>'
+        )
+        nav_xhtml = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">'
+            '<head><title>TOC</title></head>'
+            '<body><nav epub:type="toc"><ol>'
+            '<li><a href="Chapter-001.xhtml">Prologue</a></li>'
+            '<li><a href="Chapter-002.xhtml">Chapter 1: Dawn</a></li>'
+            '</ol></nav></body></html>'
+        )
+        empty_ncx = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">'
+            '<head><meta name="dtb:uid" content="id"/></head>'
+            '<docTitle><text>Malformed</text></docTitle>'
+            '<navMap/></ncx>'
+        )
+        # Missing <head>, <body>, and unclosed </html> — mirrors Anna's Archive webnovel dumps
+        bad_c1 = (
+            '<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE html>\n'
+            '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en">\n'
+            '<title>Prologue</title>\n<meta charset="utf-8" />\n'
+            '<h2>Prologue</h2>\n<p>First chapter paragraph.</p>\n'
+        )
+        bad_c2 = (
+            '<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE html>\n'
+            '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en">\n'
+            '<title>Chapter 1: Dawn</title>\n<meta charset="utf-8" />\n'
+            '<h2>Chapter 1: Dawn</h2>\n<p>Second chapter paragraph.</p>\n'
+        )
+
+        with zipfile.ZipFile(in_epub, "w") as zf:
+            zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+            zf.writestr("META-INF/container.xml", container_xml, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/content.opf", opf_xml, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/nav.xhtml", nav_xhtml, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/toc.ncx", empty_ncx, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/Chapter-001.xhtml", bad_c1, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/Chapter-002.xhtml", bad_c2, compress_type=zipfile.ZIP_DEFLATED)
+
+        translate_book(in_epub, out_full, self.translator)
+        translate_book(in_epub, out_part, self.translator, chapter_range=(2, 2))
+
+        ns_x = {"x": "http://www.w3.org/1999/xhtml"}
+        ns_n = {"n": "http://www.daisy.org/z3986/2005/ncx/"}
+        for path in (out_full, out_part):
+            with zipfile.ZipFile(path, "r") as zf:
+                for ch_name in ("OEBPS/Chapter-001.xhtml", "OEBPS/Chapter-002.xhtml"):
+                    root = _etree.fromstring(zf.read(ch_name))
+                    head = root.find("x:head", ns_x)
+                    body = root.find("x:body", ns_x)
+                    self.assertIsNotNone(head, f"{ch_name} missing <head> in {path}")
+                    self.assertIsNotNone(body, f"{ch_name} missing <body> in {path}")
+                    self.assertIsNotNone(head.find("x:title", ns_x))
+                    self.assertIsNotNone(body.find("x:p", ns_x))
+                ncx_root = _etree.fromstring(zf.read("OEBPS/toc.ncx"))
+                points = ncx_root.findall(".//n:navPoint", ns_n)
+                self.assertEqual(len(points), 2)
+
+        with zipfile.ZipFile(out_part, "r") as zf:
+            c1_txt = zf.read("OEBPS/Chapter-001.xhtml").decode("utf-8")
+            c2_txt = zf.read("OEBPS/Chapter-002.xhtml").decode("utf-8")
+            self.assertIn("First chapter paragraph.", c1_txt)
+            self.assertIn("[PT-BR] Second chapter paragraph.", c2_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
