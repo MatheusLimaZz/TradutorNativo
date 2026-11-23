@@ -1223,7 +1223,16 @@ class OpenAICompatibleTranslator(BaseTranslator):
         if stream:
             post_kwargs["stream"] = True
 
+        def _close_resp(r) -> None:
+            close_fn = getattr(r, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
         rate_attempts = 0
+        server_attempts = 0
         net_attempts = 0
         other_attempts = 0
 
@@ -1236,6 +1245,7 @@ class OpenAICompatibleTranslator(BaseTranslator):
                 status = getattr(resp, "status_code", 200)
 
                 if status == 400 and "reasoning_effort" in payload:
+                    _close_resp(resp)
                     self._reasoning_supported = False
                     payload.pop("reasoning_effort", None)
                     with _REASONING_LOCK:
@@ -1250,6 +1260,7 @@ class OpenAICompatibleTranslator(BaseTranslator):
                 if status == 429:
                     rate_attempts += 1
                     parsed_delay = _parse_retry_delay(resp)
+                    _close_resp(resp)
                     if rate_attempts > 6:
                         msg = (
                             f"[{self.engine_name}] Limite de requisições (HTTP 429) excedido após 6 tentativas."
@@ -1267,8 +1278,31 @@ class OpenAICompatibleTranslator(BaseTranslator):
                     _sleep_with_cancel(delay, cancel_check)
                     continue
 
+                if status in (500, 502, 503, 504):
+                    server_attempts += 1
+                    parsed_delay = _parse_retry_delay(resp)
+                    _close_resp(resp)
+                    if server_attempts > 5:
+                        msg = (
+                            f"[{self.engine_name}] Servidor temporariamente indisponível (HTTP {status}) após 5 tentativas."
+                        )
+                        _log_event(msg)
+                        raise RuntimeError(msg)
+                    delay = (
+                        parsed_delay
+                        if parsed_delay is not None
+                        else min(45.0, 5.0 * (2 ** (server_attempts - 1)))
+                    )
+                    _log_event(
+                        f"[{self.engine_name}] Erro temporário do servidor (HTTP {status}, tentativa {server_attempts}/5). "
+                        f"Aguardando {delay:.1f}s..."
+                    )
+                    _sleep_with_cancel(delay, cancel_check)
+                    continue
+
                 if status in (400, 401, 403, 404):
                     err_msg = (getattr(resp, "text", None) or "")[:300]
+                    _close_resp(resp)
                     msg = f"[{self.engine_name}] Erro da API (HTTP {status}): {err_msg}"
                     _log_event(msg)
                     raise RuntimeError(msg)
@@ -1292,8 +1326,9 @@ class OpenAICompatibleTranslator(BaseTranslator):
             except Exception as exc:
                 other_attempts += 1
                 if other_attempts >= 4:
-                    _log_event(f"[{self.engine_name}] _call_chat falhou após 4 tentativas: {exc}")
-                    raise
+                    msg = f"[{self.engine_name}] _call_chat falhou após 4 tentativas: {exc}"
+                    _log_event(msg)
+                    raise RuntimeError(msg) from exc
                 _sleep_with_cancel(1.0 * other_attempts, cancel_check)
 
     def _call_chat(

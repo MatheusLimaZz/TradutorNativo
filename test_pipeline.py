@@ -1870,6 +1870,49 @@ class BookTranslatorTests(unittest.TestCase):
             self.assertIn("First chapter paragraph.", c1_txt)
             self.assertIn("[PT-BR] Second chapter paragraph.", c2_txt)
 
+    def test_openai_503_retries_with_backoff_and_no_bisection(self) -> None:
+        """HTTP 503 retries 5x with backoff, closes responses, and raises RuntimeError without batch bisection."""
+        tr = OpenAICompatibleTranslator(
+            base_url="https://api.503test.example/v1",
+            api_key="k",
+            model="gemini-3.5-flash-lite",
+            workers=1,
+            max_batch_items=10,
+            compact_format=True,
+            cache=self.cache,
+        )
+        call_count = [0]
+        closed_count = [0]
+        sleep_calls = []
+
+        class _Resp503:
+            status_code = 503
+            headers = {}
+            text = "Service Unavailable"
+
+            def close(self):
+                closed_count[0] += 1
+
+            def raise_for_status(self):
+                import requests as _rq
+                raise _rq.HTTPError("503 Server Error")
+
+        def fake_post(*_args, **_kwargs):
+            call_count[0] += 1
+            return _Resp503()
+
+        with (
+            patch("requests.post", side_effect=fake_post),
+            patch("time.sleep", side_effect=lambda s: sleep_calls.append(s)),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                tr.translate_batch(["One.", "Two.", "Three.", "Four."])
+
+        self.assertIn("503", str(ctx.exception))
+        self.assertEqual(call_count[0], 6)  # 1 initial + 5 retries, no bisection!
+        self.assertEqual(closed_count[0], 6)
+        self.assertEqual(sleep_calls, [5.0, 10.0, 20.0, 40.0, 45.0])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

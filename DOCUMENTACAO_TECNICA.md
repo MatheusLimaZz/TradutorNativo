@@ -146,7 +146,7 @@ Comando para rodar:
 .venv\Scripts\python.exe test_pipeline.py
 ```
 
-### 5.2. Testes Cobertos (48 testes ao todo + suíte `smoke_test.py`):
+### 5.2. Testes Cobertos (49 testes ao todo + suíte `smoke_test.py`):
 1. `test_epub_spine_order`: Valida que o EPUB traduz na ordem exata definida no `<spine>` do OPF, e não na ordem alfabética dos arquivos.
 2. `test_epub_translation_and_bilingual`: Valida tradução estrutural e modo bilíngue de EPUB.
 3. `test_glossary_backward_compatibility_empty`: Garante que, sem glossário, o hash SHA-256 gerado é byte a byte idêntico ao histórico do aplicativo.
@@ -195,6 +195,7 @@ Comando para rodar:
 46. `test_section_classifier_and_skip_non_narrative`: Valida classificação semântica OPF/TOC/headings e preservação intacta de capa/ficha/apêndice com `skip_non_narrative=True`.
 47. `test_unified_local_provider_routing`: Valida o roteamento do motor unificado `"local_llm"` entre `OllamaTranslator` (com `num_ctx` dinâmico) e `OpenAICompatibleTranslator`.
 48. `test_epub_repairs_missing_head_body_and_empty_ncx`: Valida o reparo automático de capítulos XHTML sem `<head>`/`<body>` (traduzidos ou pulados) e reconstrução de `toc.ncx` com `<navMap/>` vazio a partir de `nav.xhtml`.
+49. `test_openai_503_retries_with_backoff_and_no_bisection`: Valida retentativas com backoff em `HTTP 503`, fechamento da resposta via `close()` e disparo de `RuntimeError` após 5 tentativas sem entrar em bissecção de lotes.
 
 ### 5.3. Validação do Executável Portável
 Para compilar e gerar a pasta portável:
@@ -354,7 +355,7 @@ Todas as fases planejadas no [PLANO_EXECUCAO.md](PLANO_EXECUCAO.md) (Fases 0–4
 - **Fase 3 (UX ao Vivo):** ✅ Concluída (CacheOnlyTranslator, exportação parcial assíncrona, Leitor ao Vivo em duas abas, edição manual protegida `manual=1`, marcadores compactos `[[N]]` com streaming SSE e recuperação parcial, buffer desacoplado com timer de 100ms e limite de 5.000 linhas).
 - **Fase 4 (Semântica de Capítulos):** ✅ Concluída (`section_classifier.py`, extração OPF `<guide>`/`<manifest>` + NCX/EPUB3 `nav.xhtml`, número/título real, seletor semântico de intervalo, checkbox `Pular não narrativos`, ícones semânticos no Leitor ao Vivo e suporte a Bookmarks/Outline em PDF).
 - **Ciclos de Velocidade, Provedores Locais Unificados & Estabilidade (Seções 11–12):** ✅ Concluídos.
-- **Suíte de Testes:** 48 testes unitários passando + `smoke_test.py` (14 pipelines offline E2E passando, 0 falhas).
+- **Suíte de Testes:** 49 testes unitários passando + `smoke_test.py` (14 pipelines offline E2E passando, 0 falhas).
 - **Executável Final:** Compilado em `dist\TradutorNativo\TradutorNativo.exe`.
 
 ---
@@ -485,3 +486,7 @@ A auditoria do log e banco `%APPDATA%\TradutorNativo\` após tradução real de 
 - **Solução Implementada:**
   - `_ensure_valid_xhtml_structure(soup, is_xml_mode)` em [epub_processor.py](epub_processor.py) move tags de cabeçalho (`title`, `meta`, `link`, `style`, `base`) para `<head>` e o restante dos nós para `<body>` (aplicado inclusive em capítulos pulados fora de `chapter_range` quando estruturalmente quebrados).
   - `_repair_empty_ncx_from_nav` preenche `<navMap/>` vazios no `toc.ncx` extraindo os links ordenados do `nav.xhtml`.
+
+### 12.6. Resiliência contra Erros Temporários de Servidor (`HTTP 500/502/503/504`)
+- **Problema:** Quando a API da nuvem devolvia `HTTP 503` (sobrecarga temporária), o erro caía no fallback genérico e disparava bissecção recursiva (`50 → 25 → 12 → ...`), multiplicando requisições contra o servidor instável em vez de aguardar recuperação.
+- **Solução Implementada ([translator_engine.py](translator_engine.py)):** `_post_with_retries` agora trata explicitamente `500/502/503/504` com até 5 retentativas e backoff exponencial (`5s → 10s → 20s → 40s → 45s`, ou `Retry-After`/`retryDelay`), fecha respostas descartadas (`resp.close()`) inclusive em retentativas e lança `RuntimeError` explícito ao esgotar, evitando bissecção desnecessária.
