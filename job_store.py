@@ -121,6 +121,17 @@ class JobStore:
             self._conn.commit()
         return job_id
 
+    @staticmethod
+    def _resolve_chapter_status(
+        current_status: str,
+        existing_keys: list[str],
+        new_keys: list[str],
+    ) -> str:
+        """Reset 'done' chapters to 'queued' when cache keys changed (e.g., glossary edits)."""
+        if current_status == "done" and existing_keys and existing_keys != new_keys:
+            return "queued"
+        return current_status
+
     def init_unit(
         self,
         job_id: str,
@@ -138,7 +149,15 @@ class JobStore:
                 (job_id, chapter_idx),
             )
             row = cur.fetchone()
-            current_status = row[0] if row else "queued"
+            raw_status = row[0] if row else "queued"
+            old_keys = [
+                r[0]
+                for r in self._conn.execute(
+                    "SELECT cache_key FROM job_segments WHERE job_id = ? AND chapter = ? ORDER BY idx",
+                    (job_id, chapter_idx),
+                ).fetchall()
+            ]
+            current_status = self._resolve_chapter_status(raw_status, old_keys, list(cache_keys))
             total = len(texts)
 
             self._conn.execute(
@@ -177,12 +196,24 @@ class JobStore:
             ).fetchall()
             status_by_chapter = {int(r[0]): r[1] for r in existing_rows}
 
+            old_keys_by_chapter: dict[int, list[str]] = {}
+            for ch, ckey in self._conn.execute(
+                "SELECT chapter, cache_key FROM job_segments WHERE job_id = ? ORDER BY chapter, idx",
+                (job_id,),
+            ).fetchall():
+                old_keys_by_chapter.setdefault(int(ch), []).append(ckey)
+
             chapter_rows = []
             segment_rows = []
             for rec in unit_records:
                 chapter_idx, title, kind, texts, cache_keys = rec[:5]
                 section_type = rec[5] if len(rec) > 5 else ""
-                current_status = status_by_chapter.get(chapter_idx, "queued")
+                raw_status = status_by_chapter.get(chapter_idx, "queued")
+                current_status = self._resolve_chapter_status(
+                    raw_status,
+                    old_keys_by_chapter.get(chapter_idx, []),
+                    list(cache_keys),
+                )
                 chapter_rows.append(
                     (job_id, chapter_idx, title, kind, len(texts), 0, current_status, section_type or "")
                 )

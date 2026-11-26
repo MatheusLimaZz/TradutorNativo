@@ -9,6 +9,26 @@ from glossary import Glossary
 from translator_engine import fix_glued_punctuation
 
 
+_IGNORABLE_WATERMARK_RE = re.compile(
+    r"(freewe[bɓ]novel|novelfull|webnovel|readlightnovel|wuxiaworld)",
+    re.IGNORECASE,
+)
+
+
+def _is_ignorable_identical(text: str) -> bool:
+    """Return True for onomatopoeia repetitions or pirate-site watermarks allowed unchanged."""
+    clean = (text or "").strip()
+    if not clean:
+        return True
+    if _IGNORABLE_WATERMARK_RE.search(clean) or any(0x1D400 <= ord(ch) <= 0x1D7FF for ch in clean):
+        return True
+    if len(clean) <= 45:
+        words = [w.lower() for w in re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ]+", clean)]
+        if words and len(set(words)) <= 2:
+            return True
+    return False
+
+
 def check_segment(
     src: str,
     dst: str,
@@ -28,8 +48,12 @@ def check_segment(
         issues.append("Tradução vazia.")
         return issues
 
-    # 2. Identical to original (for non-trivial text)
-    if len(src_strip) > 15 and src_strip.lower() == dst_strip.lower():
+    # 2. Identical to original (for non-trivial text, excluding onomatopoeia/watermarks)
+    if (
+        len(src_strip) > 15
+        and src_strip.lower() == dst_strip.lower()
+        and not _is_ignorable_identical(src_strip)
+    ):
         issues.append("Texto traduzido idêntico ao original em inglês.")
 
     # 3. Mismatched tag counts (<tN>, </tN>, <brN/>)

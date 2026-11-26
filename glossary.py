@@ -128,6 +128,11 @@ class Glossary:
         return "\n".join(lines)
 
     @classmethod
+    def from_text(cls, raw: str) -> "Glossary":
+        """Backward-compatible alias for parse_text."""
+        return cls.parse_text(raw)
+
+    @classmethod
     def parse_text(cls, raw: str) -> "Glossary":
         """Parse raw text (compatible with legacy multiline text input)."""
         if not raw:

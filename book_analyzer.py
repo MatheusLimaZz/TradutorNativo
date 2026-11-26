@@ -6,8 +6,9 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 import os
 import re
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
+from glossary import Glossary, GlossaryEntry, save_book_glossary
 from job_store import compute_file_hash
 from pipeline import list_book_units
 
@@ -33,6 +34,55 @@ ENGLISH_STOPWORDS = {
     "With", "Won't", "Would", "Wouldn't", "You", "You'd", "You'll", "You're",
     "You've", "Your", "Yours", "Yourself", "Yourselves",
 }
+
+GENERIC_COMMON_WORDS = {
+    "black", "white", "red", "blue", "green", "yellow", "gold", "golden", "silver",
+    "gray", "grey", "brown", "purple", "dark", "light", "bright",
+    "hand", "hands", "eye", "eyes", "head", "heart", "blood", "body", "face",
+    "voice", "mind", "soul", "spirit", "death", "life", "world", "time", "day",
+    "days", "night", "nights", "year", "years", "morning", "evening", "noon",
+    "man", "men", "woman", "women", "boy", "girl", "child", "children", "people",
+    "lord", "lady", "sir", "mr", "mrs", "ms", "miss", "madam", "madame", "master",
+    "king", "queen", "prince", "princess", "emperor", "empress", "duke", "count",
+    "god", "gods", "goddess", "father", "mother", "brother", "sister", "son", "daughter",
+    "chapter", "volume", "vol", "book", "part", "section", "prologue", "epilogue",
+    "bag", "sword", "swords", "blade", "mirror", "door", "room", "house", "hall",
+    "city", "town", "village", "street", "road", "path", "way", "place", "side",
+    "north", "south", "east", "west", "left", "right", "up", "down",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "january", "february", "march", "april", "may", "june", "july", "august",
+    "september", "october", "november", "december",
+    "yes", "no", "well", "oh", "ah", "eh", "hm", "hmm", "hey", "huh", "okay", "ok",
+    "please", "sorry", "thank", "thanks", "hello", "goodbye", "bye", "wait",
+    "stop", "look", "listen", "come", "go", "great", "old", "new", "first",
+    "second", "third", "last", "next", "true", "false", "high", "low", "big",
+    "small", "long", "short", "one", "two", "three", "four", "five", "six",
+    "seven", "eight", "nine", "ten", "hundred", "thousand", "million",
+}
+
+_WATERMARK_DOMAIN_RE = re.compile(
+    r"(freewe[bɓ]novel|novelfull|webnovel|readlightnovel|wuxiaworld|novels?\.(?:com|net|org)|\.(?:com|net|org)\b)",
+    re.IGNORECASE,
+)
+
+
+def _has_spoof_unicode(text: str) -> bool:
+    return any(0x1D400 <= ord(ch) <= 0x1D7FF for ch in text)
+
+
+def _is_noisy_term(term: str) -> bool:
+    """Return True if a candidate term is generic, numeric, stopword, or scrape watermark."""
+    clean = (term or "").strip()
+    if not clean or len(clean) < 2 or clean.isnumeric():
+        return True
+    if clean in ENGLISH_STOPWORDS or clean.lower() in GENERIC_COMMON_WORDS:
+        return True
+    if _WATERMARK_DOMAIN_RE.search(clean) or _has_spoof_unicode(clean):
+        return True
+    words = [w.strip("'-") for w in clean.split() if w.strip("'-")]
+    if words and all((w in ENGLISH_STOPWORDS or w.lower() in GENERIC_COMMON_WORDS) for w in words):
+        return True
+    return False
 
 SENTENCE_SPLIT_REGEX = re.compile(r"(?<=[.!?])\s+")
 CAP_WORD_REGEX = re.compile(r"\b[A-Z][a-z]+(?:'[a-z]+)?\b")
@@ -164,29 +214,27 @@ def analyze_book(
 
                     # Register longest n-gram
                     candidate = " ".join(ngram_words)
-                    freq_counter[candidate] += 1
-                    if candidate not in category_hints:
-                        category_hints[candidate] = "person" if len(ngram_words) >= 2 else "term"
-                    if len(term_contexts[candidate]) < max_contexts:
-                        term_contexts[candidate].append(sent[:180])
+                    if not _is_noisy_term(candidate):
+                        freq_counter[candidate] += 1
+                        if candidate not in category_hints:
+                            category_hints[candidate] = "person" if len(ngram_words) >= 2 else "term"
+                        if len(term_contexts[candidate]) < max_contexts:
+                            term_contexts[candidate].append(sent[:180])
 
-                    # Also register individual multi-word parts if length > 1
+                    # Also register individual multi-word parts if length > 1 and high signal
                     if len(ngram_words) > 1:
                         for single_w in ngram_words:
-                            if single_w not in ENGLISH_STOPWORDS:
+                            if not _is_noisy_term(single_w):
                                 freq_counter[single_w] += 1
 
                     i = j
                 else:
                     i += 1
 
-    # Filter out stopwords that might have slipped in
+    # Filter out stopwords, generic words, and scrape watermarks
     cleaned_items: list[tuple[str, int]] = []
     for term, count in freq_counter.items():
-        if term in ENGLISH_STOPWORDS or len(term) < 2:
-            continue
-        # Filter purely numeric or single character
-        if term.isnumeric() or len(term.strip()) <= 1:
+        if _is_noisy_term(term):
             continue
         cleaned_items.append((term, count))
 
@@ -238,6 +286,8 @@ def classify_terms_with_llm(
         '"strategy": "keep|translate|adapt", "target": "Portuguese translation or same as source if keep", "gender": "m|f|"}\n'
         "]\n"
         "Rules:\n"
+        "- SKIP ordinary everyday English words, common honorifics (Mr, Madam, Sir), colors, body parts, or generic nouns.\n"
+        "- Only include true proper names, locations, organizations, artifacts, titles/cultivation terms, or domain vocabulary.\n"
         "- Proper names of people/characters should usually have strategy 'keep' (target == source).\n"
         "- Names of locations, magical techniques, martial arts, or organizations should usually have strategy 'translate' with natural PT-BR target.\n"
         "- Return ONLY valid raw JSON array. Do not include markdown code fences or conversational text."
@@ -266,8 +316,12 @@ def classify_terms_with_llm(
                 for item in parsed:
                     if isinstance(item, dict) and "source" in item:
                         src = str(item["source"]).strip()
+                        if _is_noisy_term(src):
+                            continue
                         tgt = str(item.get("target", src)).strip()
                         strat = str(item.get("strategy", "keep" if tgt == src else "translate")).strip()
+                        if strat == "translate" and not tgt:
+                            continue
                         cat = str(item.get("category", "")).strip()
                         gen = str(item.get("gender", "")).strip()
                         entries.append(
@@ -284,3 +338,67 @@ def classify_terms_with_llm(
             if attempt == 1:
                 raise
     return []
+
+
+def auto_generate_book_glossary(
+    file_path: str,
+    book_hash: str,
+    profile: Any = None,
+    max_terms: int = 60,
+    min_frequency: int = 3,
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> Glossary:
+    """Automatically analyze a book and persist a high-signal glossary before translation starts."""
+    if progress_cb:
+        progress_cb("[Glossário Auto] Extraindo termos e nomes principais do livro...")
+
+    analysis = analyze_book(file_path, top_limit=max_terms * 2)
+    filtered_terms = [t for t in analysis.top_terms if t.frequency >= min_frequency]
+    if len(filtered_terms) < 5:
+        filtered_terms = [t for t in analysis.top_terms if t.frequency >= 2]
+    if not filtered_terms:
+        filtered_terms = analysis.top_terms[:max_terms]
+    else:
+        filtered_terms = filtered_terms[:max_terms]
+
+    if not filtered_terms:
+        return Glossary()
+
+    filtered_analysis = AnalysisResult(
+        book_hash=analysis.book_hash,
+        total_segments=analysis.total_segments,
+        top_terms=filtered_terms,
+    )
+
+    entries: list[GlossaryEntry] = []
+    if profile is not None and getattr(profile, "base_url", "") and getattr(profile, "model", ""):
+        try:
+            if progress_cb:
+                progress_cb(
+                    f"[Glossário Auto] Classificando {len(filtered_terms)} termos com IA ({profile.model})..."
+                )
+            entries = classify_terms_with_llm(filtered_analysis, profile, top_n=max_terms)
+        except Exception as exc:
+            if progress_cb:
+                progress_cb(
+                    f"[Glossário Auto] Aviso: classificação IA indisponível ({exc}); usando extração estatística."
+                )
+            entries = []
+
+    if not entries:
+        entries = [
+            GlossaryEntry(
+                source=t.term,
+                target=t.term,
+                strategy="keep",
+                category="person" if t.category_hint == "person" else "term",
+            )
+            for t in filtered_terms
+        ]
+
+    glossary = Glossary(entries=entries)
+    if book_hash and not glossary.is_empty():
+        save_book_glossary(book_hash, glossary)
+        if progress_cb:
+            progress_cb(f"[Glossário Auto] Salvo automaticamente com {len(glossary.entries)} termos de alta frequência.")
+    return glossary

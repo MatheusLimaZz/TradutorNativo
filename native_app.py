@@ -54,7 +54,7 @@ from PySide6.QtWidgets import (
 )
 
 from app_paths import get_asset_path, get_data_dir, get_default_output_dir, get_settings_path
-from book_analyzer import analyze_book, classify_terms_with_llm
+from book_analyzer import analyze_book, auto_generate_book_glossary, classify_terms_with_llm
 from glossary import Glossary, GlossaryEntry, load_book_glossary, save_book_glossary
 from job_store import JobStore, compute_file_hash
 from mobi_processor import add_book_to_calibre, find_calibredb, find_ebook_convert
@@ -660,9 +660,31 @@ class CalibreAddWorker(QObject):
             self._running = False
 
 
+def _build_translator_from_settings(
+    settings: dict[str, Any],
+    cache: TranslationCache,
+) -> BaseTranslator:
+    """Construct a translator instance from a translation settings snapshot."""
+    return build_translator(
+        engine=settings["engine"],
+        source_lang=settings["source_lang"],
+        target_lang=settings["target_lang"],
+        ollama_url=settings.get("ollama_url", OllamaTranslator.DEFAULT_URL),
+        ollama_model=settings.get("ollama_model", "qwen2.5:7b"),
+        lmstudio_url=settings.get("lmstudio_url", LMStudioTranslator.DEFAULT_URL),
+        lmstudio_model=settings.get("lmstudio_model", "local-model"),
+        glossary=settings.get("glossary", ""),
+        cache=cache,
+        provider_profile=settings.get("provider_profile"),
+        editorial_ptbr=settings.get("editorial_ptbr", False),
+        use_context=settings.get("use_context", True),
+    )
+
+
 class TranslationWorker(QThread):
     progress_changed = Signal(int, int, str)
     chapter_done = Signal(int)
+    glossary_updated = Signal(object)
     log_added = Signal(str)
     finished_ok = Signal(str)
     cancelled = Signal()
@@ -697,21 +719,35 @@ class TranslationWorker(QThread):
     def run(self) -> None:
         register_log_listener(self._emit_log)
         try:
+            book_hash = self.settings.get("book_hash") or ""
+            if self.settings.get("auto_glossary", False) and book_hash:
+                existing_gloss = load_book_glossary(book_hash)
+                if existing_gloss.is_empty():
+                    self.progress_changed.emit(0, 100, "Analisando livro e gerando glossário automático...")
+                    llm_prof = (
+                        self.settings.get("provider_profile")
+                        if self.settings["engine"] in ("openai_compat", "hybrid", "local_llm")
+                        else None
+                    )
+                    generated = auto_generate_book_glossary(
+                        self.input_path,
+                        book_hash,
+                        profile=llm_prof,
+                        max_terms=60,
+                        progress_cb=self._emit_log,
+                    )
+                    quick_notes = (self.settings.get("quick_glossary") or "").strip()
+                    if quick_notes:
+                        generated.merge(Glossary.from_text(quick_notes), overwrite=True)
+                    self.settings["glossary"] = generated
+                    self.glossary_updated.emit(generated)
+                else:
+                    self._emit_log(
+                        f"[Glossário Auto] Reutilizando glossário salvo ({len(existing_gloss.entries)} termos) — cache preservado."
+                    )
+
             self._emit_log(f"Iniciando tradução com motor '{self.settings['engine']}'...")
-            translator = build_translator(
-                engine=self.settings["engine"],
-                source_lang=self.settings["source_lang"],
-                target_lang=self.settings["target_lang"],
-                ollama_url=self.settings.get("ollama_url", OllamaTranslator.DEFAULT_URL),
-                ollama_model=self.settings.get("ollama_model", "qwen2.5:7b"),
-                lmstudio_url=self.settings.get("lmstudio_url", LMStudioTranslator.DEFAULT_URL),
-                lmstudio_model=self.settings.get("lmstudio_model", "local-model"),
-                glossary=self.settings.get("glossary", ""),
-                cache=self.cache,
-                provider_profile=self.settings.get("provider_profile"),
-                editorial_ptbr=self.settings.get("editorial_ptbr", False),
-                use_context=self.settings.get("use_context", True),
-            )
+            translator = _build_translator_from_settings(self.settings, self.cache)
 
             def _on_progress(current: int, total: int, message: str) -> None:
                 self.progress_changed.emit(int(current), max(1, int(total)), message)
@@ -739,6 +775,105 @@ class TranslationWorker(QThread):
             self.cancelled.emit()
         except Exception as exc:
             self._emit_log(f"ERRO: {exc}")
+            self.failed.emit(str(exc))
+        finally:
+            unregister_log_listener(self._emit_log)
+
+
+class QARetranslateWorker(QThread):
+    """Surgical worker that retranslates only QA-flagged segments and rebuilds output from cache."""
+
+    progress_changed = Signal(int, int, str)
+    log_added = Signal(str)
+    finished_ok = Signal(str)
+    cancelled = Signal()
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        input_path: str,
+        output_path: str,
+        settings: dict[str, Any],
+        cache: TranslationCache,
+        problematic_segments: list[dict[str, Any]],
+    ) -> None:
+        super().__init__()
+        self.input_path = input_path
+        self.output_path = output_path
+        self.settings = settings
+        self.cache = cache
+        self.problematic_segments = problematic_segments
+        self.cancel_event = threading.Event()
+        self._last_log_msg = ""
+
+    def request_cancel(self) -> None:
+        self.cancel_event.set()
+
+    def _emit_log(self, msg: str) -> None:
+        if msg == self._last_log_msg:
+            return
+        self._last_log_msg = msg
+        ts = time.strftime("%H:%M:%S")
+        self.log_added.emit(f"[{ts}] {msg}")
+
+    def run(self) -> None:
+        register_log_listener(self._emit_log)
+        try:
+            keys_to_delete = [p["cache_key"] for p in self.problematic_segments if p.get("cache_key")]
+            if keys_to_delete:
+                self.cache.delete_many(keys_to_delete, preserve_manual=True)
+
+            translator = _build_translator_from_settings(self.settings, self.cache)
+
+            seen_srcs: set[str] = set()
+            unique_srcs: list[str] = []
+            for p in self.problematic_segments:
+                src = p.get("src") or ""
+                if src.strip() and src not in seen_srcs:
+                    seen_srcs.add(src)
+                    unique_srcs.append(src)
+
+            total = max(1, len(unique_srcs))
+            self._emit_log(
+                f"[QA Cirúrgico] Retraduzindo exclusivamente {len(unique_srcs)} segmento(s) problemático(s) (restante preservado no cache)..."
+            )
+            self.progress_changed.emit(0, total, f"QA Cirúrgico: retraduzindo {len(unique_srcs)} trecho(s)...")
+
+            if unique_srcs:
+                def _on_qa_progress(done: int, tot: int) -> None:
+                    self.progress_changed.emit(
+                        int(done),
+                        max(1, int(tot)),
+                        f"QA Cirúrgico: {done}/{tot} trechos...",
+                    )
+
+                translator.translate_batch(
+                    unique_srcs,
+                    cancel_check=self.cancel_event.is_set,
+                    progress_cb=_on_qa_progress,
+                )
+
+            if self.cancel_event.is_set():
+                raise TranslationCancelled("Retradução QA cancelada pelo usuário.")
+
+            self.progress_changed.emit(total, total, "Reconstruindo livro atualizado a partir do cache...")
+            final_path = export_partial(
+                input_path=self.input_path,
+                output_path=self.output_path,
+                base_translator=translator,
+                cache=self.cache,
+                bilingual=bool(self.settings.get("bilingual", False)),
+                mobi_output_format=self.settings.get("mobi_output_format", "mobi"),
+                chapter_range=self.settings.get("chapter_range"),
+                skip_non_narrative=bool(self.settings.get("skip_non_narrative", False)),
+            )
+            self._emit_log(f"[QA Cirúrgico] Concluído! Arquivo atualizado em: {final_path}")
+            self.finished_ok.emit(final_path)
+        except TranslationCancelled:
+            self._emit_log("[QA Cirúrgico] Pausado/cancelado — progresso parcial salvo no cache.")
+            self.cancelled.emit()
+        except Exception as exc:
+            self._emit_log(f"[QA Cirúrgico] ERRO: {exc}")
             self.failed.emit(str(exc))
         finally:
             unregister_log_listener(self._emit_log)
@@ -1470,6 +1605,7 @@ class MainWindow(QMainWindow):
         self.status_worker: Optional[StatusWorker] = None
         self.pull_worker: Optional[OllamaPullWorker] = None
         self.trans_worker: Optional[TranslationWorker] = None
+        self._qa_worker: Optional[QARetranslateWorker] = None
         self._partial_worker: Optional[PartialExportWorker] = None
         self._calibre_worker: Optional[CalibreAddWorker] = None
         self.trans_started_at: float = 0.0
@@ -1477,6 +1613,7 @@ class MainWindow(QMainWindow):
         self._qa_affected_chapters: list[int] = []
         self._qa_current_job_id: Optional[str] = None
         self._active_glossary: Optional[Glossary] = None
+        self._last_run_settings: Optional[dict[str, Any]] = None
         self._book_units: list[dict] = []
 
         # UI decoupling buffer (T3.5)
@@ -1785,10 +1922,20 @@ class MainWindow(QMainWindow):
         range_row.addStretch(1)
         cfg_grid.addLayout(range_row, 5, 1, 1, 3)
 
+        checks_row6 = QHBoxLayout()
         self.chk_skip_non_narrative = QCheckBox("Pular elementos não narrativos (Capa, Folha de Rosto, Ficha, Sumário)")
         self.chk_skip_non_narrative.setChecked(True)
         self.chk_skip_non_narrative.toggled.connect(self._on_skip_non_narrative_toggled)
-        cfg_grid.addWidget(self.chk_skip_non_narrative, 6, 1, 1, 3)
+        self.auto_glossary_chk = QCheckBox("Gerar glossário automático antes de traduzir")
+        self.auto_glossary_chk.setChecked(True)
+        self.auto_glossary_chk.setToolTip(
+            "Analisa o livro e cria um glossário consistente automaticamente antes da tradução se o livro ainda não tiver um"
+        )
+        self.auto_glossary_chk.toggled.connect(lambda v: save_settings({"auto_glossary": v}))
+        checks_row6.addWidget(self.chk_skip_non_narrative)
+        checks_row6.addWidget(self.auto_glossary_chk)
+        checks_row6.addStretch(1)
+        cfg_grid.addLayout(checks_row6, 6, 1, 1, 3)
 
         cfg_grid.addWidget(QLabel("Salvar livros em:"), 7, 0)
         out_row = QHBoxLayout()
@@ -2266,6 +2413,7 @@ class MainWindow(QMainWindow):
         self.editorial_chk.setChecked(bool(cfg.get("editorial_ptbr", False)))
         self.context_chk.setChecked(bool(cfg.get("use_context", True)))
         self.chk_skip_non_narrative.setChecked(bool(cfg.get("skip_non_narrative", True)))
+        self.auto_glossary_chk.setChecked(bool(cfg.get("auto_glossary", True)))
 
     def _persist_output_dir(self) -> str:
         raw = self.output_dir_edit.text().strip() or DEFAULT_OUTPUT_DIR
@@ -2603,9 +2751,9 @@ class MainWindow(QMainWindow):
                 ):
                     reply = QMessageBox.question(
                         self,
-                        "Retraduzir capítulos afetados?",
-                        "Glossário salvo! O cache inteligente preservou todos os trechos que não usam os termos alterados.\n\n"
-                        "Deseja retraduzir os trechos afetados agora?",
+                        "Retraduzir trechos alterados?",
+                        "Glossário salvo! Somente parágrafos que contenham termos alterados precisarão ser retraduzidos (os demais serão lidos do cache).\n\n"
+                        f"Total de termos no glossário: {len(g.entries)}. Deseja aplicar agora?",
                     )
                     if reply == QMessageBox.StandardButton.Yes:
                         self._start_translation()
@@ -2791,8 +2939,12 @@ class MainWindow(QMainWindow):
                 "mobi_output_format": mobi_fmt,
                 "bilingual": self.bilingual_check.isChecked(),
                 "glossary": active_glossary,
+                "quick_glossary": quick_notes,
+                "auto_glossary": self.auto_glossary_chk.isChecked(),
+                "book_hash": book_hash,
                 "chapter_range": chapter_range,
             }
+            self._last_run_settings = dict(settings)
 
             self.btn_start.setEnabled(False)
             self.btn_cancel.setEnabled(True)
@@ -2815,6 +2967,7 @@ class MainWindow(QMainWindow):
             self.trans_worker.progress_changed.connect(self._on_progress_queued)
             self.trans_worker.log_added.connect(self._on_log_queued)
             self.trans_worker.chapter_done.connect(self._on_chapter_done)
+            self.trans_worker.glossary_updated.connect(lambda g: setattr(self, "_active_glossary", g))
             self.trans_worker.finished_ok.connect(self._on_translation_ok)
             self.trans_worker.cancelled.connect(self._on_translation_cancelled)
             self.trans_worker.failed.connect(self._on_translation_failed)
@@ -2848,6 +3001,10 @@ class MainWindow(QMainWindow):
             self.btn_cancel.setEnabled(False)
             self.lbl_step.setText("Cancelando após o lote atual (salvando cache)...")
             self.trans_worker.request_cancel()
+        if self._qa_worker and self._qa_worker.isRunning():
+            self.btn_cancel.setEnabled(False)
+            self.lbl_step.setText("Cancelando retradução QA após o lote atual (salvando cache)...")
+            self._qa_worker.request_cancel()
 
     def _on_translation_ok(self, output_path: str) -> None:
         self.btn_start.setEnabled(True)
@@ -2910,16 +3067,63 @@ class MainWindow(QMainWindow):
     def _retranslate_qa(self) -> None:
         if not self._qa_problematic_segments:
             return
-        keys_to_delete = [p["cache_key"] for p in self._qa_problematic_segments]
-        self.cache.delete_many(keys_to_delete, preserve_manual=True)
-        if hasattr(self, "_qa_current_job_id") and self._qa_current_job_id:
-            for ch in self._qa_affected_chapters:
-                self.job_store.set_chapter_status(self._qa_current_job_id, ch, "queued")
-        self.logs_edit.appendPlainText(
-            f"[QA] {len(keys_to_delete)} chaves problemáticas removidas do cache. Reprocessando capítulos {self._qa_affected_chapters}..."
-        )
+        if not self.selected_input_path or not os.path.exists(self.selected_input_path):
+            QMessageBox.warning(self, "Arquivo necessário", "Selecione o arquivo original do livro primeiro.")
+            return
+        if self._qa_worker and self._qa_worker.isRunning():
+            return
+
+        settings = dict(self._last_run_settings) if self._last_run_settings else {
+            "engine": self.engine_combo.currentData(),
+            "ollama_url": self._get_local_url("ollama_local", OllamaTranslator.DEFAULT_URL),
+            "ollama_model": self.model_combo.currentText().strip() or "qwen2.5:7b",
+            "lmstudio_url": self._get_local_url("lmstudio_local", LMStudioTranslator.DEFAULT_URL),
+            "lmstudio_model": self.model_combo.currentText().strip() or "local-model",
+            "provider_profile": self._effective_provider_profile(self.engine_combo.currentData()),
+            "editorial_ptbr": self.editorial_chk.isChecked(),
+            "use_context": self.context_chk.isChecked(),
+            "skip_non_narrative": self.chk_skip_non_narrative.isChecked(),
+            "source_lang": self.source_combo.currentData(),
+            "target_lang": self.target_combo.currentData(),
+            "mobi_output_format": self.mobi_combo.currentData(),
+            "bilingual": self.bilingual_check.isChecked(),
+            "glossary": self._active_glossary or load_book_glossary(self._get_selected_file_hash()),
+            "chapter_range": self._selected_chapter_range(),
+        }
+
+        out_path = self.last_output_path
+        if not out_path:
+            out_dir = self._persist_output_dir()
+            base = os.path.basename(self.selected_input_path)
+            stem, ext = os.path.splitext(base)
+            ext = ext.lower()
+            mobi_fmt = settings.get("mobi_output_format", "mobi")
+            out_ext = ext if ext not in (".mobi", ".azw3") else f".{mobi_fmt}"
+            out_path = resolve_clean_output_path(out_dir, stem, out_ext, chapter_range=settings.get("chapter_range"))
+
+        count_probs = len(self._qa_problematic_segments)
         self.btn_retranslate_qa.hide()
-        self._start_translation()
+        self.btn_start.setEnabled(False)
+        self.btn_cancel.setEnabled(True)
+        self.btn_export_partial.hide()
+        self.progress_bar.setValue(0)
+        self.lbl_step.setText(f"QA Cirúrgico: preparando {count_probs} trecho(s)...")
+        self.lbl_metrics.setText("")
+        self.trans_started_at = time.monotonic()
+
+        self._qa_worker = QARetranslateWorker(
+            input_path=self.selected_input_path,
+            output_path=out_path,
+            settings=settings,
+            cache=self.cache,
+            problematic_segments=list(self._qa_problematic_segments),
+        )
+        self._qa_worker.progress_changed.connect(self._on_progress_queued)
+        self._qa_worker.log_added.connect(self._on_log_queued)
+        self._qa_worker.finished_ok.connect(self._on_translation_ok)
+        self._qa_worker.cancelled.connect(self._on_translation_cancelled)
+        self._qa_worker.failed.connect(self._on_translation_failed)
+        self._qa_worker.start()
 
     def _on_translation_cancelled(self) -> None:
         self.btn_start.setEnabled(True)
@@ -2985,9 +3189,10 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Falha ao enviar p/ Calibre", msg)
 
     def closeEvent(self, event) -> None:
-        if self.trans_worker and self.trans_worker.isRunning():
-            self.trans_worker.request_cancel()
-            self.trans_worker.wait(5000)
+        for worker in (self.trans_worker, self._qa_worker):
+            if worker and worker.isRunning():
+                worker.request_cancel()
+                worker.wait(5000)
         super().closeEvent(event)
 
 
