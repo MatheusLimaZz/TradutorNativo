@@ -146,7 +146,7 @@ Comando para rodar:
 .venv\Scripts\python.exe test_pipeline.py
 ```
 
-### 5.2. Testes Cobertos (53 testes ao todo + suíte `smoke_test.py`):
+### 5.2. Testes Cobertos (57 testes ao todo + suíte `smoke_test.py`):
 1. `test_epub_spine_order`: Valida que o EPUB traduz na ordem exata definida no `<spine>` do OPF, e não na ordem alfabética dos arquivos.
 2. `test_epub_translation_and_bilingual`: Valida tradução estrutural e modo bilíngue de EPUB.
 3. `test_glossary_backward_compatibility_empty`: Garante que, sem glossário, o hash SHA-256 gerado é byte a byte idêntico ao histórico do aplicativo.
@@ -200,6 +200,10 @@ Comando para rodar:
 51. `test_no_wheel_event_filter_blocks_combo_scroll`: Verifica o bloqueio de scroll acidental do mouse em `QComboBox` fechados e `QSpinBox` via `_NoWheelEventFilter`.
 52. `test_brand_assets_and_icon_valid`: Verifica integridade de `assets/logo.png` e multi-resolução (`16x16`..`256x256`) de `assets/app_icon.ico` via `get_asset_path()`.
 53. `test_calibre_add_book_helper`: Valida integração de `add_book_to_calibre()` com `calibredb.exe` (`add <arquivo>`) e tratamento de caminho ausente.
+54. `test_book_analyzer_filters_generic_words_and_watermarks`: Garante filtragem de palavras comuns/honoríficos (`Black`, `Hand`, `Mr`, `Madam`, `Death`) e marcas d'água piratas (`freewebnovel.com`, `novelfull`) mantendo nomes próprios e termos raros.
+55. `test_auto_generate_book_glossary_statistical_and_llm_fallback`: Valida criação e persistência automática de glossário pré-tradução (`auto_generate_book_glossary`), fallback estatístico offline e alias `Glossary.from_text()`.
+56. `test_qa_ignores_onomatopoeia_and_watermarks`: Garante que onomatopeias repetidas (`Bang! Bang! Bang!`, `Clang! Clang! Clang!`) e marcas d'água spoofadas não geram falsos positivos de texto idêntico no QA.
+57. `test_surgical_qa_retranslate_only_translates_problematic_segments`: Verifica que `QARetranslateWorker` envia à API apenas os trechos marcados como problemáticos e reconstrói o livro a partir do cache sem reiniciar ou retraduzir o restante.
 
 ### 5.3. Validação do Executável Portável
 Para compilar e gerar a pasta portável:
@@ -359,7 +363,7 @@ Todas as fases planejadas no [PLANO_EXECUCAO.md](PLANO_EXECUCAO.md) (Fases 0–4
 - **Fase 3 (UX ao Vivo):** ✅ Concluída (CacheOnlyTranslator, exportação parcial assíncrona, Leitor ao Vivo em duas abas, edição manual protegida `manual=1`, marcadores compactos `[[N]]` com streaming SSE e recuperação parcial, buffer desacoplado com timer de 100ms e limite de 5.000 linhas).
 - **Fase 4 (Semântica de Capítulos):** ✅ Concluída (`section_classifier.py`, extração OPF `<guide>`/`<manifest>` + NCX/EPUB3 `nav.xhtml`, número/título real, seletor semântico de intervalo, checkbox `Pular não narrativos`, ícones semânticos no Leitor ao Vivo e suporte a Bookmarks/Outline em PDF).
 - **Ciclos de Velocidade, Provedores Locais Unificados & Estabilidade (Seções 11–12):** ✅ Concluídos.
-- **Suíte de Testes:** 53 testes unitários passando + `smoke_test.py` (14 pipelines offline E2E passando, 0 falhas).
+- **Suíte de Testes:** 57 testes unitários passando + `smoke_test.py` (14 pipelines offline E2E passando, 0 falhas).
 - **Executável Final:** Compilado em `dist\TradutorNativo\TradutorNativo.exe`.
 
 ---
@@ -505,3 +509,13 @@ A auditoria do log e banco `%APPDATA%\TradutorNativo\` após tradução real de 
   - `sanitize_output_stem()` e `is_likely_already_translated()` limpam sufixos de repositórios externos (`Anna’s Archive`, hashes longos) e alertam antes de retraduzir arquivos `_traduzido` / `_parcial`.
 - **Integração Direta com Calibre ([mobi_processor.py](mobi_processor.py), [native_app.py](native_app.py)):**
   - `find_calibredb()` e `add_book_to_calibre()` permitem enviar livros finalizados diretamente à biblioteca do Calibre via `CalibreAddWorker` e botão pós-tradução **"Enviar p/ Calibre"**, além do atalho **"Abrir Livro"**.
+
+### 12.8. Glossário Automático Pré-Tradução, QA Cirúrgico e Filtros de Alta Sinalização
+- **Glossário Automático Pré-Tradução ([book_analyzer.py](book_analyzer.py), [native_app.py](native_app.py)):**
+  - `auto_generate_book_glossary()` analisa estatisticamente os nomes próprios e termos recorrentes antes de iniciar a tradução (quando marcado *"Gerar glossário automático antes de traduzir"* e o livro ainda não possui glossário salvo), classificando via IA em motores LLM ou mantendo nomes próprios em modo estatístico — evitando invalidação tardia do cache no meio ou fim do livro.
+  - `_is_noisy_term()` e `GENERIC_COMMON_WORDS` removem substantivos/adjetivos genéricos em inglês (`Black`, `Hand`, `Mr`, `Madam`, `Death`, `Bag`) e marcas d'água de sites (`freewebnovel.com`, caracteres Unicode spoofados) para não poluir nem fragmentar as chaves de cache.
+  - Adicionado `Glossary.from_text()` em [glossary.py](glossary.py) como alias de `parse_text()`.
+- **QA Cirúrgico & Proteção de Capítulos ([native_app.py](native_app.py), [qa.py](qa.py), [job_store.py](job_store.py)):**
+  - `QARetranslateWorker` substituiu a retradução completa no botão **"Retraduzir Problemáticos"**: remove apenas as chaves problemáticas do cache, envia à API exclusivamente os trechos defeituosos e reconstrói o livro final a partir do cache via `export_partial()`.
+  - `qa.py` agora ignora onomatopeias repetidas (`Bang! Bang! Bang!`) e marcas d'água spoofadas na checagem de texto idêntico.
+  - `JobStore.init_unit()` / `init_units_batch()` rebaixam capítulos `done` para `queued` automaticamente quando as `cache_key`s mudam após edição de glossário.

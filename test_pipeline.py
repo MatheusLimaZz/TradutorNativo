@@ -2027,6 +2027,163 @@ class BookTranslatorTests(unittest.TestCase):
         cmd_arg = run_mock.call_args.args[0]
         self.assertEqual(cmd_arg, [r"C:\Program Files\Calibre2\calibredb.exe", "add", dummy_book])
 
+    def test_book_analyzer_filters_generic_words_and_watermarks(self) -> None:
+        """Statistical analyzer rejects generic common words and pirate-site watermarks while keeping proper nouns."""
+        epub_path = os.path.join(self.tmpdir, "analyzer_filter.epub")
+        with zipfile.ZipFile(epub_path, "w") as z:
+            z.writestr("mimetype", "application/epub+zip")
+            z.writestr(
+                "META-INF/container.xml",
+                '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                '<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+            )
+            z.writestr(
+                "content.opf",
+                '<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
+                '<manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+                '<spine><itemref idref="c1"/></spine></package>',
+            )
+            html = """<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ch1</title></head><body>
+            <p>Meanwhile Lumian met Madam Black near the Hall. Then Lumian saw Mr Hand holding a Bag of Death.</p>
+            <p>Again Lumian and Li Ximing trained the <em>Golden Bell</em> skill in Trier.</p>
+            <p>Follow current novels on <em>freewebnovel.com</em> and <em>novelfull</em> today.</p>
+            </body></html>"""
+            z.writestr("ch1.xhtml", html)
+
+        res = analyze_book(epub_path, top_limit=100)
+        terms = {t.term for t in res.top_terms}
+        self.assertIn("Lumian", terms)
+        self.assertIn("Li Ximing", terms)
+        self.assertIn("Golden Bell", terms)
+        for noisy in ("Black", "Madam", "Mr", "Hand", "Bag", "Death", "Hall", "freewebnovel.com", "novelfull"):
+            self.assertNotIn(noisy, terms)
+
+    def test_auto_generate_book_glossary_statistical_and_llm_fallback(self) -> None:
+        """auto_generate_book_glossary saves a clean glossary offline and falls back if LLM classification fails."""
+        from types import SimpleNamespace
+        from book_analyzer import auto_generate_book_glossary
+        from glossary import load_book_glossary
+
+        epub_path = os.path.join(self.tmpdir, "auto_gloss.epub")
+        with zipfile.ZipFile(epub_path, "w") as z:
+            z.writestr("mimetype", "application/epub+zip")
+            z.writestr(
+                "META-INF/container.xml",
+                '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                '<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+            )
+            z.writestr(
+                "content.opf",
+                '<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
+                '<manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+                '<spine><itemref idref="c1"/></spine></package>',
+            )
+            paras = "".join(
+                "<p>Later Franca spoke with Lumian in Trier about Beyonder sequences.</p>" for _ in range(4)
+            )
+            z.writestr(
+                "ch1.xhtml",
+                f'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>C1</title></head><body>{paras}</body></html>',
+            )
+
+        iso_gloss_dir = os.path.join(self.tmpdir, "auto_gloss_dir")
+        os.makedirs(iso_gloss_dir, exist_ok=True)
+        fake_profile = SimpleNamespace(
+            base_url="https://api.invalid.example/v1",
+            model="test-model",
+            get_api_key=lambda: "k",
+        )
+        with (
+            patch("app_paths.get_glossaries_dir", return_value=iso_gloss_dir),
+            patch("book_analyzer.classify_terms_with_llm", side_effect=RuntimeError("offline")),
+        ):
+            g = auto_generate_book_glossary(epub_path, "hash123", profile=fake_profile, max_terms=20)
+            loaded = load_book_glossary("hash123")
+
+        self.assertGreaterEqual(len(g.entries), 2)
+        self.assertEqual(len(loaded.entries), len(g.entries))
+        self.assertTrue(any(e.source == "Lumian" for e in g.entries))
+        self.assertTrue(all(e.strategy == "keep" for e in g.entries))
+
+        parsed_alias = Glossary.from_text("Trier = (manter)\nBeyonder = Transcendente")
+        self.assertEqual(len(parsed_alias.entries), 2)
+
+    def test_qa_ignores_onomatopoeia_and_watermarks(self) -> None:
+        """QA ignores repeated onomatopoeia and pirate watermarks while still flagging untranslated prose."""
+        self.assertEqual(check_segment("Bang! Bang! Bang!", "Bang! Bang! Bang!"), [])
+        self.assertEqual(check_segment("Clang! Clang! Clang!", "Clang! Clang! Clang!"), [])
+        self.assertEqual(
+            check_segment(
+                "Foll𝑜w current novℯls on ƒrēewebnoѵёl.cσm.",
+                "Foll𝑜w current novℯls on ƒrēewebnoѵёl.cσm.",
+            ),
+            [],
+        )
+        real_issues = check_segment(
+            "He walked quietly across the stone bridge under the silver moonlight.",
+            "He walked quietly across the stone bridge under the silver moonlight.",
+        )
+        self.assertTrue(any("idêntico" in iss.lower() for iss in real_issues))
+
+    def test_surgical_qa_retranslate_only_translates_problematic_segments(self) -> None:
+        """QARetranslateWorker translates only flagged segments and rebuilds the EPUB without touching clean cache rows."""
+        import native_app
+        from epub_processor import translate_epub
+
+        src_epub = os.path.join(self.tmpdir, "surgical_src.epub")
+        out_epub = os.path.join(self.tmpdir, "surgical_out.epub")
+        create_sample_epub(src_epub)
+
+        base_tr = MockTranslator(cache=self.cache, target_lang="Português do Brasil")
+        translate_epub(src_epub, out_epub, base_tr)
+
+        translated_calls: list[list[str]] = []
+
+        class CountingTranslator(MockTranslator):
+            def _translate_uncached(self, items, cancel_check=None, batch_progress_cb=None, on_batch_translated=None):
+                translated_calls.append(list(items))
+                return [f"[CORRIGIDO] {t}" for t in items]
+
+        # Flag exactly 1 segment as problematic (with empty/corrupted translation in cache)
+        target_src = "Chapter 2: Journey"
+        bad_key = base_tr.cache_key_for(target_src)
+        problematic = [{"cache_key": bad_key, "src": target_src, "dst": "", "issues": ["Tradução vazia."]}]
+
+        settings = {
+            "engine": "google",
+            "source_lang": "auto",
+            "target_lang": "Português do Brasil",
+            "bilingual": False,
+            "mobi_output_format": "epub",
+            "glossary": Glossary(),
+            "chapter_range": None,
+            "skip_non_narrative": False,
+            "editorial_ptbr": False,
+            "use_context": False,
+        }
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        with patch("native_app.build_translator", lambda **kw: CountingTranslator(cache=self.cache, target_lang="Português do Brasil")):
+            worker = native_app.QARetranslateWorker(
+                input_path=src_epub,
+                output_path=out_epub,
+                settings=settings,
+                cache=self.cache,
+                problematic_segments=problematic,
+            )
+            worker.run()
+
+        self.assertEqual(len(translated_calls), 1)
+        self.assertEqual(translated_calls[0], [target_src])
+        self.assertEqual(self.cache.get_many([bad_key]).get(bad_key), f"[CORRIGIDO] {target_src}")
+
+        with zipfile.ZipFile(out_epub, "r") as zf:
+            ch2 = zf.read("OEBPS/chap2.xhtml").decode("utf-8")
+            ch1 = zf.read("OEBPS/chap1.xhtml").decode("utf-8")
+        self.assertIn(f"[CORRIGIDO] {target_src}", ch2)
+        self.assertIn("Olá", ch1)
+        self.assertIn("mundo", ch1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
