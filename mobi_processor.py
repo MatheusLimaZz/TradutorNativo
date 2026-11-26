@@ -19,16 +19,61 @@ CALIBRE_CANDIDATES = [
     r"C:\Program Files (x86)\Calibre2\ebook-convert.exe",
 ]
 
+CALIBREDB_CANDIDATES = [
+    r"C:\Program Files\Calibre2\calibredb.exe",
+    r"C:\Program Files (x86)\Calibre2\calibredb.exe",
+]
 
-def find_ebook_convert() -> Optional[str]:
-    """Locate Calibre's ebook-convert executable if installed."""
-    found = shutil.which("ebook-convert")
+
+def _find_calibre_tool(cli_name: str, candidates: list[str]) -> Optional[str]:
+    """Locate a Calibre CLI executable via PATH or known installation folders."""
+    found = shutil.which(cli_name)
     if found and os.path.exists(found):
         return found
-    for candidate in CALIBRE_CANDIDATES:
+    for candidate in candidates:
         if os.path.exists(candidate):
             return candidate
     return None
+
+
+def find_ebook_convert() -> Optional[str]:
+    """Locate Calibre's ebook-convert executable if installed."""
+    return _find_calibre_tool("ebook-convert", CALIBRE_CANDIDATES)
+
+
+def find_calibredb() -> Optional[str]:
+    """Locate Calibre's calibredb executable if installed."""
+    return _find_calibre_tool("calibredb", CALIBREDB_CANDIDATES)
+
+
+def add_book_to_calibre(book_path: str) -> tuple[bool, str]:
+    """Import a book file into the local Calibre library using calibredb add."""
+    import subprocess
+
+    if not book_path or not os.path.exists(book_path):
+        return False, "Arquivo não encontrado para enviar ao Calibre."
+    calibredb = find_calibredb()
+    if not calibredb:
+        return False, "Calibre (calibredb.exe) não encontrado no sistema."
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        proc = subprocess.run(
+            [calibredb, "add", book_path],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            creationflags=creationflags,
+        )
+    except Exception as exc:
+        return False, f"Falha ao executar calibredb: {exc}"
+
+    output = (proc.stdout or "").strip() or (proc.stderr or "").strip()
+    if proc.returncode == 0:
+        return True, output or "Livro adicionado à biblioteca do Calibre."
+    return False, output or f"calibredb retornou código {proc.returncode}."
 
 
 def _run_ebook_convert(ebook_convert_exe: str, src: str, dst: str) -> None:

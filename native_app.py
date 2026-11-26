@@ -6,6 +6,7 @@ from collections import deque
 from dataclasses import replace
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -13,8 +14,8 @@ import threading
 import time
 from typing import Any, Optional
 
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent
+from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -52,11 +53,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app_paths import get_data_dir, get_default_output_dir, get_settings_path
+from app_paths import get_asset_path, get_data_dir, get_default_output_dir, get_settings_path
 from book_analyzer import analyze_book, classify_terms_with_llm
 from glossary import Glossary, GlossaryEntry, load_book_glossary, save_book_glossary
 from job_store import JobStore, compute_file_hash
-from mobi_processor import find_ebook_convert
+from mobi_processor import add_book_to_calibre, find_calibredb, find_ebook_convert
 from pipeline import SUPPORTED_EXTENSIONS, export_partial, extract_preview_snippet, list_book_units, translate_book
 from providers import (
     ProviderProfile,
@@ -92,32 +93,104 @@ SETTINGS_PATH = get_settings_path()
 
 
 DARK_STYLESHEET = """
-QMainWindow, QWidget#scrollContent {
-    background-color: #0f172a;
-    color: #f1f5f9;
-    font-family: "Segoe UI", sans-serif;
+QMainWindow, QDialog, QWidget#scrollContent {
+    background-color: #0b1120;
+    color: #e2e8f0;
+    font-family: "Segoe UI", "Inter", sans-serif;
     font-size: 13px;
 }
 QScrollArea {
     border: none;
+    background-color: #0b1120;
+}
+QScrollBar:vertical {
+    background: #0b1120;
+    width: 9px;
+    margin: 2px;
+    border-radius: 4px;
+}
+QScrollBar::handle:vertical {
+    background: #334155;
+    min-height: 28px;
+    border-radius: 4px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #475569;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+QScrollBar:horizontal {
+    background: #0b1120;
+    height: 9px;
+    margin: 2px;
+    border-radius: 4px;
+}
+QScrollBar::handle:horizontal {
+    background: #334155;
+    min-width: 28px;
+    border-radius: 4px;
+}
+QScrollBar::handle:horizontal:hover {
+    background: #475569;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0px;
+}
+QTabWidget#mainTabs::pane {
+    border: none;
+    border-top: 1px solid #1e2d45;
+    background-color: #0b1120;
+}
+QTabBar::tab {
     background-color: #0f172a;
+    color: #94a3b8;
+    border: 1px solid #1e2d45;
+    border-bottom: none;
+    border-top-left-radius: 9px;
+    border-top-right-radius: 9px;
+    padding: 9px 18px;
+    margin-right: 4px;
+    font-weight: 600;
+}
+QTabBar::tab:hover {
+    color: #e2e8f0;
+    background-color: #162238;
+}
+QTabBar::tab:selected {
+    background-color: #131c31;
+    color: #38bdf8;
+    border-color: #294164;
+    border-bottom: 2px solid #38bdf8;
+}
+QFrame#headerCard {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #111b30, stop:1 #15223b);
+    border: 1px solid #233554;
+    border-radius: 14px;
+}
+QFrame#fileWarningBanner {
+    background-color: #2a1c0b;
+    border: 1px solid #d97706;
+    border-radius: 9px;
+    padding: 6px 12px;
 }
 QGroupBox {
-    background-color: #1e293b;
-    border: 1px solid #334155;
-    border-radius: 10px;
+    background-color: #131c31;
+    border: 1px solid #22324d;
+    border-radius: 12px;
     margin-top: 14px;
-    padding: 16px 14px 12px 14px;
+    padding: 18px 15px 13px 15px;
     font-weight: 600;
     color: #e2e8f0;
 }
 QGroupBox::title {
     subcontrol-origin: margin;
     subcontrol-position: top left;
-    left: 12px;
-    padding: 0 6px;
+    left: 14px;
+    padding: 0 8px;
     color: #38bdf8;
     font-size: 13px;
+    font-weight: 700;
 }
 QLabel {
     color: #cbd5e1;
@@ -131,33 +204,46 @@ QLabel#subtitleLabel {
     font-size: 12px;
     color: #94a3b8;
 }
+QLabel#versionBadge {
+    background-color: #142847;
+    border: 1px solid #0ea5e9;
+    border-radius: 9px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 700;
+    color: #7dd3fc;
+}
 QLabel.badge {
-    background-color: #162032;
-    border: 1px solid #334155;
+    background-color: #10192b;
+    border: 1px solid #293b57;
     border-radius: 12px;
-    padding: 4px 10px;
+    padding: 4px 11px;
     font-size: 12px;
     font-weight: 600;
 }
 QFrame#dropZone {
-    background-color: #162032;
-    border: 2px dashed #475569;
-    border-radius: 10px;
-    padding: 16px;
+    background-color: #0e1628;
+    border: 2px dashed #334a6e;
+    border-radius: 12px;
+    padding: 18px;
+}
+QFrame#dropZone:hover {
+    border-color: #38bdf8;
+    background-color: #122038;
 }
 QFrame#dropZone[dragActive="true"] {
-    border-color: #38bdf8;
-    background-color: #172a45;
+    border-color: #22c55e;
+    background-color: #122a36;
 }
-QLineEdit, QComboBox, QPlainTextEdit {
-    background-color: #0f172a;
+QLineEdit, QComboBox, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox {
+    background-color: #0b1323;
     color: #f1f5f9;
-    border: 1px solid #334155;
-    border-radius: 7px;
+    border: 1px solid #273854;
+    border-radius: 8px;
     padding: 6px 10px;
     selection-background-color: #0284c7;
 }
-QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus {
+QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus, QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
     border-color: #38bdf8;
 }
 QComboBox::drop-down {
@@ -165,69 +251,123 @@ QComboBox::drop-down {
     width: 24px;
 }
 QComboBox QAbstractItemView {
-    background-color: #1e293b;
+    background-color: #131c31;
     color: #f1f5f9;
-    border: 1px solid #334155;
+    border: 1px solid #2d4263;
     selection-background-color: #0284c7;
+    outline: 0;
+}
+QListWidget, QTableWidget {
+    background-color: #0b1323;
+    color: #e2e8f0;
+    border: 1px solid #22324d;
+    border-radius: 8px;
+    gridline-color: #1e2d45;
+}
+QHeaderView::section {
+    background-color: #162238;
+    color: #cbd5e1;
+    border: none;
+    border-bottom: 1px solid #293b57;
+    padding: 6px 8px;
+    font-weight: 600;
+}
+QSplitter::handle {
+    background-color: #1e2d45;
+    width: 3px;
 }
 QPushButton {
-    background-color: #162032;
-    color: #f1f5f9;
-    border: 1px solid #334155;
-    border-radius: 7px;
+    background-color: #162238;
+    color: #e2e8f0;
+    border: 1px solid #2d4263;
+    border-radius: 8px;
     padding: 7px 14px;
     font-weight: 600;
 }
 QPushButton:hover:enabled {
     border-color: #38bdf8;
-    background-color: #1e293b;
+    background-color: #1d2d4a;
+    color: #ffffff;
+}
+QPushButton:pressed:enabled {
+    background-color: #131f35;
 }
 QPushButton:disabled {
     opacity: 0.45;
     color: #64748b;
 }
 QPushButton#btnPrimary {
-    background-color: #38bdf8;
-    color: #082f49;
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #38bdf8, stop:1 #0ea5e9);
+    color: #06253a;
     border: none;
-    padding: 9px 18px;
+    padding: 10px 20px;
     font-size: 14px;
+    font-weight: 700;
 }
 QPushButton#btnPrimary:hover:enabled {
-    background-color: #0ea5e9;
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #7dd3fc, stop:1 #38bdf8);
+    color: #06253a;
 }
 QPushButton#btnSuccess {
-    background-color: #22c55e;
-    color: #052e16;
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #22c55e, stop:1 #16a34a);
+    color: #042812;
     border: none;
+    font-weight: 700;
 }
 QPushButton#btnSuccess:hover:enabled {
-    background-color: #16a34a;
+    background-color: #4ade80;
+    color: #042812;
+}
+QPushButton#btnInfo {
+    background-color: #152c47;
+    color: #7dd3fc;
+    border: 1px solid #0284c7;
+}
+QPushButton#btnInfo:hover:enabled {
+    background-color: #1c3b5e;
+    border-color: #38bdf8;
+}
+QPushButton#btnCalibre {
+    background-color: #142a2e;
+    color: #6ee7b7;
+    border: 1px solid #10b981;
+}
+QPushButton#btnCalibre:hover:enabled {
+    background-color: #18383d;
+    border-color: #34d399;
+}
+QPushButton#btnWarning {
+    background-color: #3b260b;
+    color: #fde68a;
+    border: 1px solid #d97706;
+}
+QPushButton#btnWarning:hover:enabled {
+    background-color: #543710;
 }
 QPushButton#btnDanger {
-    background-color: #451a1a;
+    background-color: #3b1518;
     color: #fca5a5;
     border: 1px solid #991b1b;
 }
 QPushButton#btnDanger:hover:enabled {
-    background-color: #7f1d1d;
+    background-color: #5c1c20;
 }
-QCheckBox {
+QCheckBox, QRadioButton {
     color: #e2e8f0;
     spacing: 8px;
 }
 QProgressBar {
-    background-color: #0f172a;
-    border: 1px solid #334155;
-    border-radius: 7px;
-    height: 18px;
+    background-color: #0b1323;
+    border: 1px solid #273854;
+    border-radius: 8px;
+    height: 20px;
     text-align: center;
     color: #f8fafc;
-    font-weight: 600;
+    font-weight: 700;
 }
 QProgressBar::chunk {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0ea5e9, stop:0.6 #38bdf8, stop:1 #22c55e);
-    border-radius: 6px;
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0284c7, stop:0.55 #38bdf8, stop:1 #22c55e);
+    border-radius: 7px;
 }
 """
 
@@ -257,6 +397,44 @@ def save_settings(updates: dict[str, Any]) -> None:
         pass
 
 
+def sanitize_output_stem(stem: str) -> str:
+    """Clean noisy library/archive suffixes (e.g. Anna's Archive hashes) from output filenames."""
+    clean = (stem or "").strip()
+    if not clean:
+        return "livro"
+    # Strip trailing archive attribution & md5/hash blocks like "-- 3e83e15b... -- Anna’s Archive"
+    clean = re.sub(r"\s*--\s*(?:anna[’']s archive|z-?lib(?:rary)?|libgen|oceanofpdf).*$", "", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"\s*\((?:z-?library|anna[’']s archive)\)\s*$", "", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"\s*--\s*[0-9a-f]{16,}\s*$", "", clean, flags=re.IGNORECASE)
+    # Strip existing translated/partial/chapter-range suffixes so outputs do not double up
+    clean = re.sub(r"(?:_(?:traduzido|parcial|pt[-_]?br)|_cap\d+-\d+)+$", "", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"[\\/:*?\"<>|]+", " ", clean)
+    clean = re.sub(r"\s*(?:--\s*){2,}", " -- ", clean)
+    clean = re.sub(r"\s{2,}", " ", clean).strip(" -_.")
+    if len(clean) > 80:
+        truncated = clean[:80].rsplit(" ", 1)[0].strip(" -_.")
+        clean = truncated if len(truncated) >= 24 else clean[:80].strip(" -_.")
+    return clean or (stem.strip(" -_.") or "livro")
+
+
+def is_likely_already_translated(path: str) -> tuple[bool, str]:
+    """Detect whether the selected input file appears to be an already-translated export."""
+    if not path:
+        return False, ""
+    base = os.path.basename(path)
+    stem, _ = os.path.splitext(base)
+    if re.search(r"(_traduzido|_parcial|_pt[-_]?br)(_cap\d+-\d+)?$", stem, re.IGNORECASE):
+        return True, f"O nome do arquivo '{base}' indica que ele já foi traduzido ou exportado parcialmente."
+    try:
+        out_dir = os.path.abspath(DEFAULT_OUTPUT_DIR)
+        parent = os.path.abspath(os.path.dirname(path))
+        if os.path.commonpath([out_dir, parent]) == out_dir:
+            return True, "Este arquivo está dentro da pasta de saída de livros traduzidos."
+    except Exception:
+        pass
+    return False, ""
+
+
 def resolve_clean_output_path(
     output_dir: str,
     stem: str,
@@ -264,6 +442,7 @@ def resolve_clean_output_path(
     chapter_range: Optional[tuple[int, int]] = None,
 ) -> str:
     os.makedirs(output_dir, exist_ok=True)
+    stem = sanitize_output_stem(stem)
     suffix = f"_cap{chapter_range[0]}-{chapter_range[1]}" if chapter_range else ""
     candidate = os.path.join(output_dir, f"{stem}_traduzido{suffix}{out_ext}")
     if not os.path.exists(candidate):
@@ -294,6 +473,35 @@ def format_duration(seconds: float) -> str:
     if mins > 0:
         return f"{mins}m {rem:02d}s"
     return f"{rem}s"
+
+
+class _NoWheelEventFilter(QObject):
+    """Block accidental mouse-wheel value changes on closed combos and spinboxes."""
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Wheel:
+            if isinstance(watched, QComboBox):
+                view = watched.view()
+                if view is None or not view.isVisible():
+                    event.ignore()
+                    return True
+            elif isinstance(watched, (QSpinBox, QDoubleSpinBox)):
+                event.ignore()
+                return True
+        return super().eventFilter(watched, event)
+
+
+def install_no_wheel_filters(root: QObject) -> _NoWheelEventFilter:
+    """Attach a shared wheel-guard filter to all QComboBox/QSpinBox children of root."""
+    filt = getattr(root, "_no_wheel_filter", None)
+    if filt is None:
+        filt = _NoWheelEventFilter(root)
+        setattr(root, "_no_wheel_filter", filt)
+    for cls in (QComboBox, QSpinBox, QDoubleSpinBox):
+        for widget in root.findChildren(cls):
+            widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            widget.installEventFilter(filt)
+    return filt
 
 
 class StatusWorker(QObject):
@@ -422,6 +630,32 @@ class OllamaPullWorker(QObject):
             self.pull_finished.emit(True, f"Modelo {self.model_name} instalado e pronto!")
         except Exception as exc:
             self.pull_finished.emit(False, f"Erro ao baixar {self.model_name}: {exc}")
+        finally:
+            self._running = False
+
+
+class CalibreAddWorker(QObject):
+    add_finished = Signal(bool, str)
+
+    def __init__(self, book_path: str) -> None:
+        super().__init__()
+        self.book_path = book_path
+        self._running = False
+
+    def isRunning(self) -> bool:
+        return self._running
+
+    def start(self) -> None:
+        self._running = True
+        t = threading.Thread(target=self.run, daemon=True)
+        t.start()
+
+    def run(self) -> None:
+        try:
+            ok, msg = add_book_to_calibre(self.book_path)
+            self.add_finished.emit(ok, msg)
+        except Exception as exc:
+            self.add_finished.emit(False, str(exc))
         finally:
             self._running = False
 
@@ -625,6 +859,7 @@ class ProviderConfigDialog(QDialog):
         bottom_row.addWidget(self.btn_save)
         bottom_row.addWidget(self.btn_cancel)
         main_layout.addLayout(bottom_row)
+        install_no_wheel_filters(self)
 
     def _load_list(self) -> None:
         self.list_widget.clear()
@@ -917,6 +1152,7 @@ class BookGlossaryDialog(QDialog):
         bottom_row.addWidget(self.btn_save)
         bottom_row.addWidget(self.btn_cancel)
         layout.addLayout(bottom_row)
+        install_no_wheel_filters(self)
 
     def _load_table(self) -> None:
         self.table.setRowCount(0)
@@ -955,6 +1191,12 @@ class BookGlossaryDialog(QDialog):
             combo_gen.setCurrentIndex(1 if entry.gender == "m" else 2)
 
         edit_note = QLineEdit(entry.note)
+
+        filt = getattr(self, "_no_wheel_filter", None)
+        if filt is not None:
+            for cb in (combo_cat, combo_strat, combo_gen):
+                cb.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                cb.installEventFilter(filt)
 
         self.table.setItem(row, 0, item_src)
         self.table.setItem(row, 1, item_freq)
@@ -1211,8 +1453,11 @@ class DropZoneFrame(QFrame):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Tradutor de Livros (Nativo) — EPUB, PDF e MOBI")
-        self.resize(980, 820)
+        self.setWindowTitle("TradutorNativo — EPUB, PDF, MOBI e AZW3")
+        icon_path = get_asset_path("app_icon.ico")
+        if os.path.exists(icon_path):
+            self.setWindowIcon(QIcon(icon_path))
+        self.resize(1000, 840)
         self.setMinimumSize(780, 620)
         self.setAcceptDrops(True)
 
@@ -1226,6 +1471,7 @@ class MainWindow(QMainWindow):
         self.pull_worker: Optional[OllamaPullWorker] = None
         self.trans_worker: Optional[TranslationWorker] = None
         self._partial_worker: Optional[PartialExportWorker] = None
+        self._calibre_worker: Optional[CalibreAddWorker] = None
         self.trans_started_at: float = 0.0
         self._qa_problematic_segments: list[dict] = []
         self._qa_affected_chapters: list[int] = []
@@ -1254,6 +1500,7 @@ class MainWindow(QMainWindow):
         self.reader_refresh_timer.start()
 
         self._build_ui()
+        install_no_wheel_filters(self)
         self._load_saved_settings()
         self._on_engine_changed()
         self.refresh_status()
@@ -1267,23 +1514,53 @@ class MainWindow(QMainWindow):
         root_layout.setContentsMargins(18, 16, 18, 22)
         root_layout.setSpacing(12)
 
-        # Header
-        header_row = QHBoxLayout()
+        # Header Card
+        header_card = QFrame()
+        header_card.setObjectName("headerCard")
+        header_row = QHBoxLayout(header_card)
+        header_row.setContentsMargins(16, 12, 16, 12)
+        header_row.setSpacing(14)
+
+        self.lbl_logo = QLabel()
+        self.lbl_logo.setFixedSize(44, 44)
+        logo_path = get_asset_path("logo.png")
+        if os.path.exists(logo_path):
+            pix = QPixmap(logo_path)
+            if not pix.isNull():
+                self.lbl_logo.setPixmap(
+                    pix.scaled(
+                        44,
+                        44,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+        header_row.addWidget(self.lbl_logo)
+
         title_col = QVBoxLayout()
-        title_lbl = QLabel("Tradutor de Livros — EPUB, PDF e MOBI")
+        title_col.setSpacing(2)
+        title_line = QHBoxLayout()
+        title_line.setSpacing(8)
+        title_lbl = QLabel("TradutorNativo")
         title_lbl.setObjectName("titleLabel")
+        version_badge = QLabel("v2.0")
+        version_badge.setObjectName("versionBadge")
+        title_line.addWidget(title_lbl)
+        title_line.addWidget(version_badge)
+        title_line.addStretch(1)
+
         sub_lbl = QLabel(
-            "App Desktop 100% Nativo • Preserva formatação, imagens e layout • Google 4x Paralelo, IA em Nuvem & IA Local Unificada"
+            "Tradução de Livros EPUB, PDF, MOBI e AZW3 • Google 4x Paralelo, IA em Nuvem & IA Local"
         )
         sub_lbl.setObjectName("subtitleLabel")
-        title_col.addWidget(title_lbl)
+        title_col.addLayout(title_line)
         title_col.addWidget(sub_lbl)
         header_row.addLayout(title_col, 1)
 
         self.btn_open_out_top = QPushButton("Abrir Pasta de Saída")
         self.btn_open_out_top.clicked.connect(lambda: self._open_in_explorer(self.output_dir_edit.text().strip()))
         header_row.addWidget(self.btn_open_out_top)
-        root_layout.addLayout(header_row)
+        root_layout.addWidget(header_card)
 
         # Status Group (Unified Local AI + Calibre + Cache)
         status_group = QGroupBox("Status do Sistema & IA Local")
@@ -1347,6 +1624,18 @@ class MainWindow(QMainWindow):
         self.drop_zone.file_dropped.connect(self._set_input_file)
         self.drop_zone.clicked.connect(self._browse_input_file)
         file_layout.addWidget(self.drop_zone)
+
+        self.file_warning_banner = QFrame()
+        self.file_warning_banner.setObjectName("fileWarningBanner")
+        warn_layout = QHBoxLayout(self.file_warning_banner)
+        warn_layout.setContentsMargins(10, 6, 10, 6)
+        self.lbl_file_warning = QLabel("")
+        self.lbl_file_warning.setWordWrap(True)
+        self.lbl_file_warning.setStyleSheet("color: #fde68a; font-weight: 600; font-size: 12px;")
+        warn_layout.addWidget(self.lbl_file_warning)
+        self.file_warning_banner.hide()
+        file_layout.addWidget(self.file_warning_banner)
+
         root_layout.addWidget(file_group)
 
         # Translation Settings Group
@@ -1556,7 +1845,7 @@ class MainWindow(QMainWindow):
         self.logs_edit.setReadOnly(True)
         self.logs_edit.setMinimumHeight(140)
         self.logs_edit.setStyleSheet(
-            "background-color: #090e1a; font-family: Consolas, monospace; font-size: 12px;"
+            "background-color: #080d1a; font-family: Consolas, monospace; font-size: 12px;"
         )
         prog_layout.addWidget(self.logs_edit)
 
@@ -1566,10 +1855,20 @@ class MainWindow(QMainWindow):
         self.btn_cancel.setEnabled(False)
         self.btn_cancel.clicked.connect(self._cancel_translation)
 
-        self.btn_show_file = QPushButton("Mostrar Arquivo na Pasta")
+        self.btn_open_book = QPushButton("Abrir Livro")
+        self.btn_open_book.setObjectName("btnInfo")
+        self.btn_open_book.hide()
+        self.btn_open_book.clicked.connect(self._open_translated_book)
+
+        self.btn_show_file = QPushButton("Mostrar na Pasta")
         self.btn_show_file.setObjectName("btnSuccess")
         self.btn_show_file.hide()
         self.btn_show_file.clicked.connect(lambda: self._open_in_explorer(self.last_output_path or ""))
+
+        self.btn_send_calibre = QPushButton("Enviar p/ Calibre")
+        self.btn_send_calibre.setObjectName("btnCalibre")
+        self.btn_send_calibre.hide()
+        self.btn_send_calibre.clicked.connect(self._send_to_calibre)
 
         self.btn_save_as = QPushButton("Salvar Cópia Como...")
         self.btn_save_as.hide()
@@ -1588,7 +1887,9 @@ class MainWindow(QMainWindow):
 
         prog_btns.addWidget(self.btn_cancel)
         prog_btns.addWidget(self.btn_export_partial)
+        prog_btns.addWidget(self.btn_open_book)
         prog_btns.addWidget(self.btn_show_file)
+        prog_btns.addWidget(self.btn_send_calibre)
         prog_btns.addWidget(self.btn_save_as)
         prog_btns.addWidget(self.btn_retranslate_qa)
         prog_btns.addStretch(1)
@@ -1886,6 +2187,7 @@ class MainWindow(QMainWindow):
         out_dir = self._persist_output_dir()
         base = os.path.basename(self.selected_input_path)
         stem, ext = os.path.splitext(base)
+        stem = sanitize_output_stem(stem)
         ext = ext.lower()
         mobi_fmt = self.mobi_combo.currentData()
         out_ext = ext if ext not in (".mobi", ".azw3") else f".{mobi_fmt}"
@@ -2055,6 +2357,17 @@ class MainWindow(QMainWindow):
         self.lbl_selected_file.setText(
             f"Selecionado: {os.path.basename(self.selected_input_path)} ({mb:.2f} MB)"
         )
+        self.btn_open_book.hide()
+        self.btn_send_calibre.hide()
+        warn, reason = is_likely_already_translated(self.selected_input_path)
+        if warn:
+            self.lbl_file_warning.setText(
+                f"Aviso: {reason} Traduzir este arquivo novamente pode gerar texto retraduzido ou redundante."
+            )
+            self.file_warning_banner.show()
+        else:
+            self.lbl_file_warning.clear()
+            self.file_warning_banner.hide()
         self._book_units = []
         try:
             units = list_book_units(self.selected_input_path)
@@ -2382,6 +2695,16 @@ class MainWindow(QMainWindow):
             )
             return
 
+        warn_translated, warn_reason = is_likely_already_translated(self.selected_input_path)
+        if warn_translated:
+            reply = QMessageBox.question(
+                self,
+                "Arquivo já traduzido?",
+                f"{warn_reason}\n\nDeseja realmente traduzir este arquivo mesmo assim?",
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
         try:
             engine = self.engine_combo.currentData()
             ollama_url = self._get_local_url("ollama_local", OllamaTranslator.DEFAULT_URL)
@@ -2474,7 +2797,9 @@ class MainWindow(QMainWindow):
             self.btn_start.setEnabled(False)
             self.btn_cancel.setEnabled(True)
             self.btn_export_partial.show()
+            self.btn_open_book.hide()
             self.btn_show_file.hide()
+            self.btn_send_calibre.hide()
             self.btn_save_as.hide()
             self.lbl_saved_path.hide()
             self.logs_edit.clear()
@@ -2535,7 +2860,14 @@ class MainWindow(QMainWindow):
         self.last_output_path = output_path
         self.lbl_saved_path.setText(f"Salvo em: {output_path}")
         self.lbl_saved_path.show()
+        self.btn_open_book.show()
         self.btn_show_file.show()
+        if find_calibredb():
+            self.btn_send_calibre.setEnabled(True)
+            self.btn_send_calibre.setText("Enviar p/ Calibre")
+            self.btn_send_calibre.show()
+        else:
+            self.btn_send_calibre.hide()
         self.btn_save_as.show()
         self.refresh_status()
 
@@ -2618,6 +2950,40 @@ class MainWindow(QMainWindow):
             shutil.copy2(self.last_output_path, chosen)
             self.lbl_saved_path.setText(f"Cópia salva em: {chosen}")
 
+    def _open_translated_book(self) -> None:
+        if not self.last_output_path or not os.path.exists(self.last_output_path):
+            QMessageBox.warning(self, "Arquivo indisponível", "O arquivo traduzido não foi encontrado no disco.")
+            return
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(os.path.abspath(self.last_output_path))
+            else:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.abspath(self.last_output_path)))
+        except Exception as exc:
+            QMessageBox.critical(self, "Erro ao abrir livro", f"Não foi possível abrir o livro:\n\n{exc}")
+
+    def _send_to_calibre(self) -> None:
+        if not self.last_output_path or not os.path.exists(self.last_output_path):
+            QMessageBox.warning(self, "Arquivo indisponível", "O arquivo traduzido não foi encontrado para envio.")
+            return
+        if self._calibre_worker and self._calibre_worker.isRunning():
+            return
+        self.btn_send_calibre.setEnabled(False)
+        self.btn_send_calibre.setText("Enviando p/ Calibre...")
+        self._calibre_worker = CalibreAddWorker(self.last_output_path)
+        self._calibre_worker.add_finished.connect(self._on_calibre_finished)
+        self._calibre_worker.start()
+
+    def _on_calibre_finished(self, ok: bool, msg: str) -> None:
+        self.btn_send_calibre.setEnabled(True)
+        self.btn_send_calibre.setText("Enviar p/ Calibre")
+        if ok:
+            self.logs_edit.appendPlainText(f"[Calibre] {msg}")
+            QMessageBox.information(self, "Calibre", f"Livro enviado para a biblioteca do Calibre!\n\n{msg}")
+        else:
+            self.logs_edit.appendPlainText(f"[Calibre Erro] {msg}")
+            QMessageBox.warning(self, "Falha ao enviar p/ Calibre", msg)
+
     def closeEvent(self, event) -> None:
         if self.trans_worker and self.trans_worker.isRunning():
             self.trans_worker.request_cancel()
@@ -2629,6 +2995,9 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(DARK_STYLESHEET)
+    icon_path = get_asset_path("app_icon.ico")
+    if os.path.exists(icon_path):
+        app.setWindowIcon(QIcon(icon_path))
     win = MainWindow()
     win.show()
     return app.exec()
