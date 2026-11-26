@@ -7,6 +7,8 @@ echo ==================================================
 ".venv\Scripts\pyinstaller.exe" ^
   --noconfirm --clean --onedir --windowed ^
   --name "TradutorNativo" ^
+  --icon "assets\app_icon.ico" ^
+  --add-data "assets;assets" ^
   --exclude-module onnxruntime ^
   --exclude-module numpy ^
   --exclude-module networkx ^

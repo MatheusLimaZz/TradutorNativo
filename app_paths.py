@@ -98,8 +98,32 @@ def get_glossaries_dir() -> str:
     return gloss_dir
 
 
+def get_asset_path(rel_path: str) -> str:
+    """Resolve an asset file path inside bundled PyInstaller resources or source assets/."""
+    import sys
+
+    clean_rel = rel_path.lstrip("/\\")
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        base_dir = sys._MEIPASS  # type: ignore[attr-defined]
+    else:
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+
+    if clean_rel.startswith(("assets/", "assets\\")):
+        return os.path.join(base_dir, clean_rel)
+    return os.path.join(base_dir, "assets", clean_rel)
+
+
 def get_default_output_dir() -> str:
     """Ensure and return the default translated-books output directory."""
+    import sys
+
+    if getattr(sys, "frozen", False):
+        docs_dir = os.path.join(os.path.expanduser("~"), "Documents")
+        if os.path.isdir(docs_dir):
+            out_dir = os.path.join(docs_dir, "TradutorNativo")
+            os.makedirs(out_dir, exist_ok=True)
+            return out_dir
+
     out_dir = os.path.join(get_data_dir(), "outputs")
     os.makedirs(out_dir, exist_ok=True)
     return out_dir
