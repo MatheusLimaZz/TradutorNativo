@@ -146,7 +146,7 @@ Comando para rodar:
 .venv\Scripts\python.exe test_pipeline.py
 ```
 
-### 5.2. Testes Cobertos (49 testes ao todo + suíte `smoke_test.py`):
+### 5.2. Testes Cobertos (53 testes ao todo + suíte `smoke_test.py`):
 1. `test_epub_spine_order`: Valida que o EPUB traduz na ordem exata definida no `<spine>` do OPF, e não na ordem alfabética dos arquivos.
 2. `test_epub_translation_and_bilingual`: Valida tradução estrutural e modo bilíngue de EPUB.
 3. `test_glossary_backward_compatibility_empty`: Garante que, sem glossário, o hash SHA-256 gerado é byte a byte idêntico ao histórico do aplicativo.
@@ -196,6 +196,10 @@ Comando para rodar:
 47. `test_unified_local_provider_routing`: Valida o roteamento do motor unificado `"local_llm"` entre `OllamaTranslator` (com `num_ctx` dinâmico) e `OpenAICompatibleTranslator`.
 48. `test_epub_repairs_missing_head_body_and_empty_ncx`: Valida o reparo automático de capítulos XHTML sem `<head>`/`<body>` (traduzidos ou pulados) e reconstrução de `toc.ncx` com `<navMap/>` vazio a partir de `nav.xhtml`.
 49. `test_openai_503_retries_with_backoff_and_no_bisection`: Valida retentativas com backoff em `HTTP 503`, fechamento da resposta via `close()` e disparo de `RuntimeError` após 5 tentativas sem entrar em bissecção de lotes.
+50. `test_sanitize_output_stem_and_already_translated_detection`: Garante limpeza de sufixos ruidosos (`Anna’s Archive`, hashes longos, `_traduzido`), preservação de nomes limpos e detecção de arquivos já traduzidos.
+51. `test_no_wheel_event_filter_blocks_combo_scroll`: Verifica o bloqueio de scroll acidental do mouse em `QComboBox` fechados e `QSpinBox` via `_NoWheelEventFilter`.
+52. `test_brand_assets_and_icon_valid`: Verifica integridade de `assets/logo.png` e multi-resolução (`16x16`..`256x256`) de `assets/app_icon.ico` via `get_asset_path()`.
+53. `test_calibre_add_book_helper`: Valida integração de `add_book_to_calibre()` com `calibredb.exe` (`add <arquivo>`) e tratamento de caminho ausente.
 
 ### 5.3. Validação do Executável Portável
 Para compilar e gerar a pasta portável:
@@ -355,7 +359,7 @@ Todas as fases planejadas no [PLANO_EXECUCAO.md](PLANO_EXECUCAO.md) (Fases 0–4
 - **Fase 3 (UX ao Vivo):** ✅ Concluída (CacheOnlyTranslator, exportação parcial assíncrona, Leitor ao Vivo em duas abas, edição manual protegida `manual=1`, marcadores compactos `[[N]]` com streaming SSE e recuperação parcial, buffer desacoplado com timer de 100ms e limite de 5.000 linhas).
 - **Fase 4 (Semântica de Capítulos):** ✅ Concluída (`section_classifier.py`, extração OPF `<guide>`/`<manifest>` + NCX/EPUB3 `nav.xhtml`, número/título real, seletor semântico de intervalo, checkbox `Pular não narrativos`, ícones semânticos no Leitor ao Vivo e suporte a Bookmarks/Outline em PDF).
 - **Ciclos de Velocidade, Provedores Locais Unificados & Estabilidade (Seções 11–12):** ✅ Concluídos.
-- **Suíte de Testes:** 49 testes unitários passando + `smoke_test.py` (14 pipelines offline E2E passando, 0 falhas).
+- **Suíte de Testes:** 53 testes unitários passando + `smoke_test.py` (14 pipelines offline E2E passando, 0 falhas).
 - **Executável Final:** Compilado em `dist\TradutorNativo\TradutorNativo.exe`.
 
 ---
@@ -490,3 +494,14 @@ A auditoria do log e banco `%APPDATA%\TradutorNativo\` após tradução real de 
 ### 12.6. Resiliência contra Erros Temporários de Servidor (`HTTP 500/502/503/504`)
 - **Problema:** Quando a API da nuvem devolvia `HTTP 503` (sobrecarga temporária), o erro caía no fallback genérico e disparava bissecção recursiva (`50 → 25 → 12 → ...`), multiplicando requisições contra o servidor instável em vez de aguardar recuperação.
 - **Solução Implementada ([translator_engine.py](translator_engine.py)):** `_post_with_retries` agora trata explicitamente `500/502/503/504` com até 5 retentativas e backoff exponencial (`5s → 10s → 20s → 40s → 45s`, ou `Retry-After`/`retryDelay`), fecha respostas descartadas (`resp.close()`) inclusive em retentativas e lança `RuntimeError` explícito ao esgotar, evitando bissecção desnecessária.
+
+### 12.7. Identidade Visual, Repaginação Editorial Dark, Proteções UX e Integração com Calibre
+- **Identidade Visual & Empacotamento ([assets/](assets/), [app_paths.py](app_paths.py), [build_exe.bat](build_exe.bat)):**
+  - Adicionados [assets/logo.png](assets/logo.png) (256×256) e ícone Windows multi-resolução [assets/app_icon.ico](assets/app_icon.ico) (`16, 24, 32, 48, 64, 128, 256` px), resolvidos em desenvolvimento e PyInstaller via `get_asset_path()`.
+  - Pasta padrão de saída no executável congelado (`sys.frozen`) direcionada para `~/Documents/TradutorNativo` quando disponível, evitando salvar resultados finais dentro de `AppData`.
+- **Interface & Proteções UX ([native_app.py](native_app.py)):**
+  - `DARK_STYLESHEET` repaginado para tema midnight editorial (`#0b1120` / `#131c31`), cabeçalho `#headerCard` com logo e badge `v2.0`, abas `QTabBar` estilizadas, scrollbars discretos e botões semânticos com gradientes suaves.
+  - `_NoWheelEventFilter` / `install_no_wheel_filters()` impedem alterações acidentais por scroll do mouse em `QComboBox`, `QSpinBox` e `QDoubleSpinBox` fechados.
+  - `sanitize_output_stem()` e `is_likely_already_translated()` limpam sufixos de repositórios externos (`Anna’s Archive`, hashes longos) e alertam antes de retraduzir arquivos `_traduzido` / `_parcial`.
+- **Integração Direta com Calibre ([mobi_processor.py](mobi_processor.py), [native_app.py](native_app.py)):**
+  - `find_calibredb()` e `add_book_to_calibre()` permitem enviar livros finalizados diretamente à biblioteca do Calibre via `CalibreAddWorker` e botão pós-tradução **"Enviar p/ Calibre"**, além do atalho **"Abrir Livro"**.

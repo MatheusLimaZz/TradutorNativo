@@ -1913,6 +1913,120 @@ class BookTranslatorTests(unittest.TestCase):
         self.assertEqual(closed_count[0], 6)
         self.assertEqual(sleep_calls, [5.0, 10.0, 20.0, 40.0, 45.0])
 
+    def test_sanitize_output_stem_and_already_translated_detection(self) -> None:
+        """Sanitize noisy archive suffixes cleanly and flag already-translated input files."""
+        import native_app
+
+        self.assertEqual(native_app.sanitize_output_stem("native_book"), "native_book")
+        noisy = (
+            "A Regressor's Tale of Cultivation -- Tremendous -- 2026 -- "
+            "3e83e15b047b6ab12df0eb041c9baeab -- Anna’s Archive_traduzido"
+        )
+        cleaned = native_app.sanitize_output_stem(noisy)
+        self.assertLessEqual(len(cleaned), 80)
+        self.assertNotIn("Anna", cleaned)
+        self.assertNotIn("3e83e15b", cleaned)
+        self.assertNotIn("_traduzido", cleaned)
+        self.assertTrue(cleaned.startswith("A Regressor's Tale of Cultivation"))
+
+        self.assertTrue(native_app.is_likely_already_translated("livro_traduzido.epub")[0])
+        self.assertTrue(native_app.is_likely_already_translated("livro_parcial.epub")[0])
+        self.assertFalse(native_app.is_likely_already_translated("clean_novel.epub")[0])
+
+    def test_no_wheel_event_filter_blocks_combo_scroll(self) -> None:
+        """Wheel scrolling on closed QComboBox or QSpinBox is ignored without changing values."""
+        import native_app
+        from PySide6.QtCore import QPoint, QPointF, Qt
+        from PySide6.QtGui import QWheelEvent
+        from PySide6.QtWidgets import QApplication, QComboBox, QSpinBox, QWidget
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        _app = QApplication.instance() or QApplication([])
+        host = QWidget()
+        combo = QComboBox(host)
+        combo.addItems(["Primeiro", "Segundo", "Terceiro"])
+        spin = QSpinBox(host)
+        spin.setRange(1, 10)
+        spin.setValue(3)
+        native_app.install_no_wheel_filters(host)
+
+        wheel_evt = QWheelEvent(
+            QPointF(5, 5),
+            QPointF(5, 5),
+            QPoint(0, -120),
+            QPoint(0, -120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(combo, wheel_evt)
+        self.assertEqual(combo.currentIndex(), 0)
+
+        spin_evt = QWheelEvent(
+            QPointF(5, 5),
+            QPointF(5, 5),
+            QPoint(0, 120),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(spin, spin_evt)
+        self.assertEqual(spin.value(), 3)
+
+    def test_brand_assets_and_icon_valid(self) -> None:
+        """Logo PNG and multi-resolution Windows ICO load cleanly via get_asset_path."""
+        from app_paths import get_asset_path
+        from PySide6.QtGui import QIcon, QPixmap
+        from PySide6.QtWidgets import QApplication
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        _app = QApplication.instance() or QApplication([])
+
+        logo_path = get_asset_path("logo.png")
+        ico_path = get_asset_path("app_icon.ico")
+        self.assertTrue(os.path.exists(logo_path), f"Missing {logo_path}")
+        self.assertTrue(os.path.exists(ico_path), f"Missing {ico_path}")
+        self.assertGreater(os.path.getsize(ico_path), 4000)
+
+        pix = QPixmap(logo_path)
+        self.assertFalse(pix.isNull())
+        icon = QIcon(ico_path)
+        self.assertFalse(icon.isNull())
+        sizes = {(sz.width(), sz.height()) for sz in icon.availableSizes()}
+        self.assertIn((16, 16), sizes)
+        self.assertIn((256, 256), sizes)
+
+    def test_calibre_add_book_helper(self) -> None:
+        """add_book_to_calibre invokes calibredb add with the book path and handles missing files."""
+        from unittest.mock import MagicMock
+        import mobi_processor
+
+        ok_missing, msg_missing = mobi_processor.add_book_to_calibre(
+            os.path.join(self.tmpdir, "nao_existe.epub")
+        )
+        self.assertFalse(ok_missing)
+        self.assertIn("encontrado", msg_missing)
+
+        dummy_book = os.path.join(self.tmpdir, "book.epub")
+        with open(dummy_book, "wb") as f:
+            f.write(b"PK\x03\x04dummy")
+
+        fake_proc = MagicMock(returncode=0, stdout="Added book ids: 42", stderr="")
+        with (
+            patch("mobi_processor.find_calibredb", return_value=r"C:\Program Files\Calibre2\calibredb.exe"),
+            patch("subprocess.run", return_value=fake_proc) as run_mock,
+        ):
+            ok, msg = mobi_processor.add_book_to_calibre(dummy_book)
+
+        self.assertTrue(ok)
+        self.assertIn("42", msg)
+        run_mock.assert_called_once()
+        cmd_arg = run_mock.call_args.args[0]
+        self.assertEqual(cmd_arg, [r"C:\Program Files\Calibre2\calibredb.exe", "add", dummy_book])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
