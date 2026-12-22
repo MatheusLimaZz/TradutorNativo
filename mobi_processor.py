@@ -7,10 +7,15 @@ import shutil
 import subprocess
 import tempfile
 import zipfile
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
-from epub_processor import translate_epub
-from job_store import JobStore
+from epub_processor import (
+    collect_epub_units_for_estimate,
+    extract_epub_preview_snippet,
+    list_epub_units,
+    translate_epub,
+)
+from job_store import JobStore, compute_file_hash
 from translator_engine import BaseTranslator, TranslationCancelled
 
 
@@ -146,6 +151,67 @@ def _package_html_dir_as_epub(extracted_dir: str, epub_path: str) -> None:
                 zout.write(full, rel, compress_type=zipfile.ZIP_DEFLATED)
 
 
+def extract_mobi_to_epub(input_path: str, dest_epub_path: str) -> None:
+    """Convert or unpack a MOBI/AZW3 file into an EPUB file at dest_epub_path."""
+    ebook_convert = find_ebook_convert()
+    if ebook_convert:
+        _run_ebook_convert(ebook_convert, input_path, dest_epub_path)
+        return
+
+    import mobi  # type: ignore
+
+    extracted_temp_dir, _filepath = mobi.extract(input_path)
+    try:
+        _package_html_dir_as_epub(extracted_temp_dir, dest_epub_path)
+    finally:
+        shutil.rmtree(extracted_temp_dir, ignore_errors=True)
+
+
+def list_mobi_units(input_path: str) -> list[dict[str, Any]]:
+    """Inspect MOBI/AZW3 chapter units via temporary EPUB conversion."""
+    if not os.path.exists(input_path):
+        return []
+    temp_dir = tempfile.mkdtemp(prefix="mobi_units_")
+    try:
+        temp_epub = os.path.join(temp_dir, "inspect.epub")
+        extract_mobi_to_epub(input_path, temp_epub)
+        return list_epub_units(temp_epub)
+    except Exception:
+        return []
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def extract_mobi_preview_snippet(input_path: str, min_chars: int = 200) -> str:
+    """Extract a representative preview paragraph from a MOBI/AZW3 file."""
+    if not os.path.exists(input_path):
+        return ""
+    temp_dir = tempfile.mkdtemp(prefix="mobi_preview_")
+    try:
+        temp_epub = os.path.join(temp_dir, "preview.epub")
+        extract_mobi_to_epub(input_path, temp_epub)
+        return extract_epub_preview_snippet(temp_epub, min_chars=min_chars)
+    except Exception:
+        return ""
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def collect_mobi_units_for_estimate(input_path: str) -> list[Any]:
+    """Collect MOBI/AZW3 units via temporary EPUB conversion for workload estimation."""
+    if not os.path.exists(input_path):
+        return []
+    temp_dir = tempfile.mkdtemp(prefix="mobi_est_")
+    try:
+        temp_epub = os.path.join(temp_dir, "estimate.epub")
+        extract_mobi_to_epub(input_path, temp_epub)
+        return collect_epub_units_for_estimate(temp_epub)
+    except Exception:
+        return []
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
 def translate_mobi(
     input_path: str,
     output_path: str,
@@ -162,6 +228,7 @@ def translate_mobi(
     """Translate a MOBI/AZW3 file by converting via EPUB and optionally back to MOBI/AZW3."""
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     ebook_convert = find_ebook_convert()
+    orig_book_hash = compute_file_hash(input_path) if os.path.exists(input_path) else None
     temp_dir = tempfile.mkdtemp(prefix="mobi_trans_")
 
     try:
@@ -174,16 +241,7 @@ def translate_mobi(
         if progress_callback:
             progress_callback(0, 100, "Convertendo MOBI/AZW3 para estrutura EPUB...")
 
-        if ebook_convert:
-            _run_ebook_convert(ebook_convert, input_path, temp_in_epub)
-        else:
-            import mobi  # type: ignore
-
-            extracted_temp_dir, _filepath = mobi.extract(input_path)
-            try:
-                _package_html_dir_as_epub(extracted_temp_dir, temp_in_epub)
-            finally:
-                shutil.rmtree(extracted_temp_dir, ignore_errors=True)
+        extract_mobi_to_epub(input_path, temp_in_epub)
 
         def _epub_progress(step: float, total: float, msg: str) -> None:
             if progress_callback:
@@ -201,6 +259,8 @@ def translate_mobi(
             chapter_range=chapter_range,
             chapter_done_cb=chapter_done_cb,
             skip_non_narrative=skip_non_narrative,
+            book_hash_override=orig_book_hash,
+            original_input_path=input_path,
         )
 
         if cancel_check and cancel_check():

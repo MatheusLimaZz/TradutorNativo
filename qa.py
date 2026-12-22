@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import re
 from typing import Optional
 
@@ -57,15 +58,20 @@ def check_segment(
         issues.append("Texto traduzido idêntico ao original em inglês.")
 
     # 3. Mismatched tag counts (<tN>, </tN>, <brN/>)
-    src_t_open = set(re.findall(r"<t\d+>", src))
-    dst_t_open = set(re.findall(r"<t\d+>", dst))
-    if src_t_open != dst_t_open:
-        issues.append(f"Tags de formatação divergentes: origem={sorted(src_t_open)} vs destino={sorted(dst_t_open)}")
+    src_t_open = Counter(re.findall(r"<t\d+>", src))
+    dst_t_open = Counter(re.findall(r"<t\d+>", dst))
+    src_t_close = Counter(re.findall(r"</t\d+>", src))
+    dst_t_close = Counter(re.findall(r"</t\d+>", dst))
+    if src_t_open != dst_t_open or src_t_close != dst_t_close:
+        issues.append(
+            f"Tags de formatação divergentes: origem={sorted(src_t_open.items())}/{sorted(src_t_close.items())} "
+            f"vs destino={sorted(dst_t_open.items())}/{sorted(dst_t_close.items())}"
+        )
 
-    src_br = set(re.findall(r"<br\d*/>", src))
-    dst_br = set(re.findall(r"<br\d*/>", dst))
+    src_br = Counter(re.findall(r"<br\d*/>", src))
+    dst_br = Counter(re.findall(r"<br\d*/>", dst))
     if src_br != dst_br:
-        issues.append(f"Quebras de linha <br/> divergentes: origem={sorted(src_br)} vs destino={sorted(dst_br)}")
+        issues.append(f"Quebras de linha <br/> divergentes: origem={sorted(src_br.items())} vs destino={sorted(dst_br.items())}")
 
     # 4. Glued punctuation check
     fixed_punct = fix_glued_punctuation(dst)
@@ -80,7 +86,7 @@ def check_segment(
         elif ratio > 2.5:
             issues.append(f"Tradução suspeitamente longa (razão {ratio:.2f} > 2.50).")
 
-    # 6. Glossary 'keep' terms preserved
+    # 6. Glossary compliance ('keep' preserved and 'translate' not left verbatim)
     if glossary and not glossary.is_empty():
         relevant = glossary.relevant_for(src)
         for entry in relevant:
@@ -89,6 +95,18 @@ def check_segment(
                 pattern = re.compile(r"\b" + re.escape(entry.source) + r"\b", re.IGNORECASE)
                 if not pattern.search(dst):
                     issues.append(f"Termo protegido ausente na tradução: '{entry.source}'.")
+            elif (
+                entry.strategy == "translate"
+                and len(entry.source) >= 4
+                and entry.target
+                and entry.source.lower() != entry.target.lower()
+            ):
+                src_pat = re.compile(r"\b" + re.escape(entry.source) + r"\b", re.IGNORECASE)
+                tgt_pat = re.compile(r"\b" + re.escape(entry.target) + r"\b", re.IGNORECASE)
+                if src_pat.search(dst) and not tgt_pat.search(dst):
+                    issues.append(
+                        f"Termo do glossário não traduzido: '{entry.source}' (esperado: '{entry.target}')."
+                    )
 
     return issues
 

@@ -594,6 +594,51 @@ def extract_epub_preview_snippet(
     return best
 
 
+def collect_epub_units_for_estimate(input_path: str) -> list[Unit]:
+    """Quickly collect classified EPUB units directly from ZIP without extracting to disk."""
+    if not os.path.exists(input_path):
+        return []
+    units: list[Unit] = []
+    try:
+        with zipfile.ZipFile(input_path, "r") as zf:
+            spine_files, opf_soup, opf_dir = _get_epub_spine_and_opf(zf)
+            opf_hints = extract_opf_section_hints(opf_soup, opf_dir) if opf_soup else {}
+            toc_map = extract_epub_toc_map_from_zip(zf, opf_soup=opf_soup, opf_dir=opf_dir)
+            for idx, sf in enumerate(spine_files):
+                try:
+                    raw_bytes = zf.read(sf)
+                except Exception:
+                    continue
+                soup, _xml_mode = _parse_markup(raw_bytes, sf.lower().endswith(".xhtml"))
+                blocks = [tag for tag in soup.find_all(BLOCK_TAGS) if _is_leaf_translatable_block(tag)]
+                chapter_texts: list[str] = []
+                for blk in blocks:
+                    serialized, _tmap = protect_inline_tags(blk)
+                    if serialized.strip() and _has_alpha(serialized):
+                        chapter_texts.append(serialized)
+                info = classify_epub_section(
+                    rel_path=sf,
+                    html_sample=raw_bytes[:6144].decode("utf-8", errors="replace"),
+                    opf_hint=opf_hints.get(sf, ""),
+                    toc_title=toc_map.get(sf, ""),
+                    text_block_count=len(chapter_texts),
+                )
+                units.append(
+                    Unit(
+                        index=idx,
+                        title=info.title,
+                        kind="chapter",
+                        texts=chapter_texts,
+                        section_type=info.section_type,
+                        display_label=info.display_label,
+                        is_narrative=info.is_narrative,
+                    )
+                )
+    except Exception as exc:
+        _log_event(f"[epub] Erro ao estimar unidades: {exc}")
+    return units
+
+
 def _read_spine_order(temp_dir: str) -> list[str]:
     """Read the OPF spine to determine the true reading order of chapters."""
     try:
@@ -654,6 +699,18 @@ def _read_spine_order(temp_dir: str) -> list[str]:
         return []
 
 
+def _safe_extract_zip(zf: zipfile.ZipFile, dest_dir: str) -> None:
+    """Safely extract zip members, rejecting any Zip Slip path traversal entries."""
+    dest_real = os.path.realpath(dest_dir)
+    members = zf.infolist()
+    for member in members:
+        target = os.path.realpath(os.path.join(dest_real, member.filename))
+        if target != dest_real and not target.startswith(dest_real + os.sep):
+            raise ValueError(f"Caminho inválido no arquivo EPUB (Zip Slip): {member.filename}")
+    for member in members:
+        zf.extract(member, dest_real)
+
+
 def translate_epub(
     input_path: str,
     output_path: str,
@@ -665,6 +722,8 @@ def translate_epub(
     chapter_range: Optional[tuple[int, int]] = None,
     chapter_done_cb: Optional[Callable[[int], None]] = None,
     skip_non_narrative: bool = False,
+    book_hash_override: Optional[str] = None,
+    original_input_path: Optional[str] = None,
 ) -> str:
     """Translate an EPUB file while preserving structure, styles, images, and TOC."""
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
@@ -672,7 +731,7 @@ def translate_epub(
 
     try:
         with zipfile.ZipFile(input_path, "r") as zf:
-            zf.extractall(temp_dir)
+            _safe_extract_zip(zf, temp_dir)
 
         content_files: list[str] = []
         ncx_files: list[str] = []
@@ -835,10 +894,10 @@ def translate_epub(
         # 3. Translate units in order via chapter_runner and track in job_store
         job_id = None
         if job_store:
-            book_hash = compute_file_hash(input_path)
+            book_hash = book_hash_override or compute_file_hash(input_path)
             job_id = job_store.create_or_resume_job(
                 book_hash=book_hash,
-                input_path=input_path,
+                input_path=original_input_path or input_path,
                 output_path=output_path,
                 engine=translator.engine_name,
                 model=translator.model_id,

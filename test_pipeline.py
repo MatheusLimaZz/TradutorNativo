@@ -2184,6 +2184,350 @@ class BookTranslatorTests(unittest.TestCase):
         self.assertIn("Olá", ch1)
         self.assertIn("mundo", ch1)
 
+    def test_glossary_compiled_cache_invalidation(self) -> None:
+        """Glossary compiles regex patterns once and automatically invalidates when entries change."""
+        g = Glossary(entries=[GlossaryEntry(source="Golden Core", target="Núcleo Dourado", strategy="translate")])
+        first = g.relevant_for("He reached the Golden Core realm.")
+        self.assertEqual([e.source for e in first], ["Golden Core"])
+        cached_ref = g._compiled_entries
+        second = g.relevant_for("Another Golden Core mention.")
+        self.assertEqual([e.source for e in second], ["Golden Core"])
+        self.assertIs(g._compiled_entries, cached_ref)
+
+        g.entries.append(GlossaryEntry(source="Silver Sword", target="Espada Prateada", strategy="translate"))
+        third = g.relevant_for("A Silver Sword flashed near the Golden Core.")
+        self.assertIsNot(g._compiled_entries, cached_ref)
+        self.assertEqual({e.source for e in third}, {"Golden Core", "Silver Sword"})
+
+    def test_book_analyzer_extracts_epub_emphasis_terms(self) -> None:
+        """analyze_book extracts <em>/<i> terms directly from EPUB DOM with emphasis hint and filters noisy italics."""
+        epub_path = os.path.join(self.tmpdir, "emphasis_test.epub")
+        with zipfile.ZipFile(epub_path, "w") as z:
+            z.writestr("mimetype", "application/epub+zip")
+            z.writestr(
+                "META-INF/container.xml",
+                '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                '<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+            )
+            z.writestr(
+                "content.opf",
+                '<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/opf" version="2.0">'
+                '<manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+                '<spine><itemref idref="c1"/></spine></package>',
+            )
+            html = (
+                '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>C1</title></head><body>'
+                '<p>He whispered <em>crimson lotus</em> twice and read <i>freewebnovel.com</i>.</p>'
+                '</body></html>'
+            )
+            z.writestr("ch1.xhtml", html)
+
+        res = analyze_book(epub_path, top_limit=50)
+        by_term = {t.term: t for t in res.top_terms}
+        self.assertIn("crimson lotus", by_term)
+        self.assertEqual(by_term["crimson lotus"].category_hint, "emphasis")
+        self.assertNotIn("freewebnovel.com", by_term)
+
+    def test_epub_safe_extract_zip_rejects_zip_slip(self) -> None:
+        """_safe_extract_zip rejects archives containing ../ path traversal entries."""
+        from epub_processor import _safe_extract_zip
+
+        bad_zip = os.path.join(self.tmpdir, "zipslip.epub")
+        with zipfile.ZipFile(bad_zip, "w") as z:
+            z.writestr("../escaped.txt", "malicious")
+
+        dest = os.path.join(self.tmpdir, "extract_target")
+        os.makedirs(dest, exist_ok=True)
+        with zipfile.ZipFile(bad_zip, "r") as z:
+            with self.assertRaises(ValueError):
+                _safe_extract_zip(z, dest)
+
+    def test_mobi_preserves_original_book_hash_and_lists_units(self) -> None:
+        """translate_mobi records original MOBI book_hash in JobStore and pipeline.list_book_units supports .mobi."""
+        from job_store import JobStore, compute_file_hash
+        from pipeline import list_book_units
+        import mobi_processor
+
+        fake_mobi = os.path.join(self.tmpdir, "novel.mobi")
+        with open(fake_mobi, "wb") as f:
+            f.write(b"FAKE-MOBI-BINARY-HEADER-1234567890")
+        expected_hash = compute_file_hash(fake_mobi)
+
+        sample_epub = os.path.join(self.tmpdir, "converted_src.epub")
+        create_sample_epub(sample_epub)
+
+        def _fake_extract(_src: str, dest: str) -> None:
+            shutil.copy2(sample_epub, dest)
+
+        js = JobStore(self.cache.db_path)
+        try:
+            out_epub = os.path.join(self.tmpdir, "novel_out.epub")
+            with (
+                patch.object(mobi_processor, "extract_mobi_to_epub", side_effect=_fake_extract),
+                patch.object(mobi_processor, "find_ebook_convert", return_value=None),
+            ):
+                units = list_book_units(fake_mobi)
+                self.assertGreaterEqual(len(units), 2)
+
+                tr = MockTranslator(cache=self.cache, target_lang="Português do Brasil")
+                mobi_processor.translate_mobi(
+                    input_path=fake_mobi,
+                    output_path=out_epub,
+                    translator=tr,
+                    output_format="epub",
+                    job_store=js,
+                )
+
+            job = js.get_latest_job(expected_hash)
+            self.assertIsNotNone(job)
+            self.assertEqual(job["input_path"], fake_mobi)
+            self.assertEqual(job["status"], "done")
+        finally:
+            js.close()
+
+    def test_hybrid_context_injection_and_openai_usage_stats(self) -> None:
+        """HybridTranslator injects preceding context when use_context=True and tracks API token usage."""
+        import re
+        from providers import ProviderProfile
+        from translator_engine import GoogleBatchTranslator, HybridTranslator
+
+        prof = ProviderProfile(
+            id="test_rev",
+            name="Test Reviewer",
+            base_url="https://api.example.com/v1",
+            model="test-model",
+            cache_namespace="openai:test",
+            workers=1,
+            max_batch_chars=120,
+            max_batch_items=1,
+        )
+        ht = HybridTranslator(reviewer_profile=prof, cache=self.cache, use_context=True)
+
+        seen_prompts: list[str] = []
+
+        class _FakeResp:
+            status_code = 200
+            headers = {}
+            text = ""
+
+            def __init__(self, out_txt: str):
+                self._out = out_txt
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {
+                    "choices": [{"message": {"content": self._out}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+                }
+
+        def _fake_post(_url, **kwargs):
+            user_prompt = kwargs["json"]["messages"][1]["content"]
+            seen_prompts.append(user_prompt)
+            m = re.search(r'<seg id="0"><src>[\s\S]*?</src><draft>([\s\S]*?)</draft></seg>', user_prompt)
+            draft = m.group(1) if m else "ok"
+            return _FakeResp(f'<seg id="0">REV:{draft}</seg>')
+
+        with (
+            patch.object(GoogleBatchTranslator, "_request_google", lambda _self, p: f"G({p})"),
+            patch("requests.post", side_effect=_fake_post),
+        ):
+            out = ht.translate_batch(["First paragraph here.", "Second paragraph here."])
+
+        self.assertEqual(len(out), 2)
+        self.assertGreaterEqual(len(seen_prompts), 2)
+        self.assertIn("[Contexto anterior imediato", seen_prompts[1])
+        self.assertIn("First paragraph here.", seen_prompts[1])
+
+        usage = ht.get_usage_summary()
+        self.assertEqual(usage["prompt_tokens"], 200)
+        self.assertEqual(usage["completion_tokens"], 100)
+        self.assertEqual(usage["total_tokens"], 300)
+        self.assertEqual(usage["requests"], 2)
+
+    def test_qa_detects_missing_closing_tag_and_untranslated_glossary_term(self) -> None:
+        """qa.check_segment catches unbalanced </tN> closing tags and untranslated strategy='translate' glossary terms."""
+        issues_close = check_segment("Hello <t0>world</t0>!", "Olá <t0>mundo!")
+        self.assertTrue(any("Tags de formatação divergentes" in i for i in issues_close))
+
+        g = Glossary(entries=[GlossaryEntry(source="Golden Core", target="Núcleo Dourado", strategy="translate")])
+        issues_gloss = check_segment(
+            "He condensed the Golden Core.",
+            "Ele condensou o Golden Core.",
+            glossary=g,
+        )
+        self.assertTrue(any("Termo do glossário não traduzido" in i for i in issues_gloss))
+
+        clean_gloss = check_segment(
+            "He condensed the Golden Core.",
+            "Ele condensou o Núcleo Dourado.",
+            glossary=g,
+        )
+        self.assertEqual(clean_gloss, [])
+
+    def test_format_reader_html_escapes_html_and_renders_placeholders(self) -> None:
+        """format_reader_html escapes unsafe HTML while rendering <brN/> and stripping <tN> wrappers."""
+        import native_app
+
+        rendered = native_app.format_reader_html("<script>alert(1)</script> <t0>Olá</t0><br0/>Mundo")
+        self.assertNotIn("<script>", rendered)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", rendered)
+        self.assertIn("Olá<br/>Mundo", rendered)
+        self.assertNotIn("<t0>", rendered)
+
+        untrans = native_app.format_reader_html("Raw <tag>", is_untranslated=True)
+        self.assertIn("#64748b", untrans)
+        self.assertIn("&lt;tag&gt;", untrans)
+
+    def test_log_event_rotates_when_exceeding_max_bytes(self) -> None:
+        """_log_event rotates the log file to .1 when file size reaches MAX_LOG_BYTES."""
+        import translator_engine
+
+        log_path = os.path.join(self.tmpdir, "rot_test.log")
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write("x" * 200)
+
+        with (
+            patch.object(translator_engine, "DEFAULT_LOG_PATH", log_path),
+            patch.object(translator_engine, "MAX_LOG_BYTES", 100),
+        ):
+            translator_engine._log_event("after rotation")
+
+        self.assertTrue(os.path.exists(f"{log_path}.1"))
+        with open(log_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("after rotation", content)
+        self.assertNotIn("x" * 200, content)
+
+    def test_cli_arg_parser_and_chapter_range(self) -> None:
+        """cli.py parses new engines, profiles, and chapter ranges accurately."""
+        import cli
+
+        self.assertEqual(cli._parse_chapter_range("2-15"), (2, 15))
+        self.assertIsNone(cli._parse_chapter_range(None))
+        with self.assertRaises(ValueError):
+            cli._parse_chapter_range("10-5")
+
+        parser = cli.build_arg_parser()
+        ns = parser.parse_args([
+            "book.epub",
+            "--engine", "openai_compat",
+            "--profile", "gemini_flash",
+            "--chapter-range", "1-5",
+            "--skip-non-narrative",
+            "--editorial-ptbr",
+            "--auto-glossary",
+            "--no-context",
+        ])
+        self.assertEqual(ns.engine, "openai_compat")
+        self.assertEqual(ns.profile, "gemini_flash")
+        self.assertEqual(ns.chapter_range, "1-5")
+        self.assertTrue(ns.skip_non_narrative)
+        self.assertTrue(ns.editorial_ptbr)
+        self.assertTrue(ns.auto_glossary)
+        self.assertTrue(ns.no_context)
+
+    def test_google_translate_glossary_protection_and_ptbr_gender_agreement(self) -> None:
+        """GoogleBatchTranslator protects translate terms via ⟦ZQY⟧ and fixes PT-BR masculine/feminine articles."""
+        g = Glossary(entries=[
+            GlossaryEntry(source="Golden Sect", target="Seita Dourada", strategy="translate", gender="f"),
+            GlossaryEntry(source="Iron Gate", target="Portão de Ferro", strategy="translate", gender="m"),
+        ])
+        gt = GoogleBatchTranslator(source_lang="en", target_lang="pt-BR", glossary=g, cache=self.cache)
+
+        seen_payloads: list[str] = []
+
+        def fake_google(payload: str) -> str:
+            seen_payloads.append(payload)
+            return (
+                payload
+                .replace("entered the", "entrou no")
+                .replace("From the", "Do")
+                .replace("through the", "pela")
+            )
+
+        with patch.object(gt, "_request_google", side_effect=fake_google):
+            out = gt.translate_batch([
+                "He entered the Golden Sect.",
+                "From the Golden Sect he passed through the Iron Gate.",
+            ])
+
+        self.assertTrue(any("⟦ZQY0⟧" in p for p in seen_payloads))
+        self.assertEqual(out[0], "He entrou na Seita Dourada.")
+        self.assertEqual(out[1], "Da Seita Dourada he passed pelo Portão de Ferro.")
+
+    def test_job_store_list_recent_jobs(self) -> None:
+        """JobStore.list_recent_jobs returns jobs ordered by recency with done_chapters counts."""
+        from job_store import JobStore
+
+        js = JobStore(self.cache.db_path)
+        try:
+            j1 = js.create_or_resume_job("h1", "/books/vol1.epub", "/out/v1.epub", "google", "g", "en", "pt", 2)
+            js.init_unit(j1, 0, "Cap 1", "chapter", ["A"], ["k1"])
+            js.init_unit(j1, 1, "Cap 2", "chapter", ["B"], ["k2"])
+            js.set_chapter_status(j1, 0, "done", 1)
+
+            j2 = js.create_or_resume_job("h2", "/books/vol2.epub", "/out/v2.epub", "openai", "m", "en", "pt", 1)
+            js.init_unit(j2, 0, "Cap 1", "chapter", ["C"], ["k3"])
+            js.set_chapter_status(j2, 0, "done", 1)
+            js.set_job_status(j2, "done")
+
+            recent = js.list_recent_jobs(limit=10)
+            self.assertEqual(len(recent), 2)
+            by_hash = {r["book_hash"]: r for r in recent}
+            self.assertEqual(by_hash["h1"]["done_chapters"], 1)
+            self.assertEqual(by_hash["h1"]["total_chapters"], 2)
+            self.assertEqual(by_hash["h2"]["done_chapters"], 1)
+            self.assertEqual(by_hash["h2"]["status"], "done")
+        finally:
+            js.close()
+
+    def test_estimate_translation_workload_cached_vs_uncached(self) -> None:
+        """estimate_translation_workload distinguishes cached vs uncached segments and estimates tokens/requests."""
+        from pipeline import estimate_translation_workload
+
+        epub_path = os.path.join(self.tmpdir, "est_sample.epub")
+        create_sample_epub(epub_path)
+        tr = MockTranslator(cache=self.cache, target_lang="Português do Brasil")
+
+        est_before = estimate_translation_workload(epub_path, tr)
+        self.assertGreater(est_before["total_segments"], 0)
+        self.assertEqual(est_before["cached_segments"], 0)
+        self.assertEqual(est_before["uncached_segments"], est_before["total_segments"])
+        self.assertGreater(est_before["est_input_tokens"], 0)
+        self.assertGreater(est_before["est_requests"], 0)
+
+        out_epub = os.path.join(self.tmpdir, "est_out.epub")
+        translate_epub(epub_path, out_epub, tr)
+
+        est_after = estimate_translation_workload(epub_path, tr)
+        self.assertEqual(est_after["uncached_segments"], 0)
+        self.assertEqual(est_after["cached_segments"], est_after["total_segments"])
+        self.assertEqual(est_after["est_input_tokens"], 0)
+        self.assertEqual(est_after["est_requests"], 0)
+
+    def test_providers_include_gemini_flash_lite_and_modular_packages(self) -> None:
+        """Default profiles include gemini_flash_lite and modular engine/ui packages re-export cleanly."""
+        from providers import DEFAULT_PROFILES
+        from engine.cache import TranslationCache as EngineCache
+        from engine.prompts import fix_glued_punctuation as engine_fix
+        from ui.theme import DARK_STYLESHEET, format_reader_html as ui_fmt
+        from ui.workers import EstimateWorker, TranslationWorker as UIWorker
+        from ui.dialogs import QAInspectionDialog
+        import native_app
+        import translator_engine
+
+        ids = {p.id for p in DEFAULT_PROFILES}
+        self.assertIn("gemini_flash_lite", ids)
+        self.assertIs(translator_engine.TranslationCache, EngineCache)
+        self.assertIs(translator_engine.fix_glued_punctuation, engine_fix)
+        self.assertIs(native_app.TranslationWorker, UIWorker)
+        self.assertIs(native_app.EstimateWorker, EstimateWorker)
+        self.assertIs(native_app.QAInspectionDialog, QAInspectionDialog)
+        self.assertIs(native_app.format_reader_html, ui_fmt)
+        self.assertTrue(len(DARK_STYLESHEET) > 200)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

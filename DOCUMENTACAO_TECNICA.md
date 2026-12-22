@@ -519,3 +519,22 @@ A auditoria do log e banco `%APPDATA%\TradutorNativo\` após tradução real de 
   - `QARetranslateWorker` substituiu a retradução completa no botão **"Retraduzir Problemáticos"**: remove apenas as chaves problemáticas do cache, envia à API exclusivamente os trechos defeituosos e reconstrói o livro final a partir do cache via `export_partial()`.
   - `qa.py` agora ignora onomatopeias repetidas (`Bang! Bang! Bang!`) e marcas d'água spoofadas na checagem de texto idêntico.
   - `JobStore.init_unit()` / `init_units_batch()` rebaixam capítulos `done` para `queued` automaticamente quando as `cache_key`s mudam após edição de glossário.
+
+---
+
+## Evolução v2.1 — Arquitetura Modular, Qualidade, Fila em Lote e Estimativa
+
+- **Modularização retrocompatível (`engine/` e `ui/`):**
+  - `engine/cache.py`: `TranslationCache` (com `close()`), `TranslationCancelled`, `_should_cache` e `_log_event` com rotação automática de `translator.log` em 5 MB (`.1`).
+  - `engine/prompts.py`: composição de prompts, marcadores compactos `[[N]]`, pontuação colada e contexto deslizante.
+  - `ui/theme.py`, `ui/workers.py`, `ui/dialogs.py`: tema escuro, workers assíncronos (`FetchModelsWorker`, `BookAnalysisWorker`, `AIClassifyWorker`, `EstimateWorker`, `TranslationWorker`, `QARetranslateWorker`) e diálogos (`ProviderConfigDialog`, `PreviewDialog`, `BookGlossaryDialog`, `QAInspectionDialog`), mantendo re-exportação completa em `native_app.py` e `translator_engine.py`.
+- **Glossário `translate` com concordância de gênero PT-BR no Google Translate:**
+  - `GoogleBatchTranslator` agora protege termos `translate`/`adapt` com tokens `⟦ZQY{idx}⟧` antes da tradução e ajusta artigos/contrações PT-BR (`o/a`, `do/da`, `no/na`, `ao/à`, `pelo/pela`, `um/uma`) conforme o campo `gender` (`m`/`f`).
+- **Perfil `gemini_flash_lite` (Tier Gratuito):** adicionado em `providers.py` apontando para `gemini-3.5-flash-lite`.
+- **Fila de Livros (Batch Queue) & Livros Recentes:**
+  - `JobStore.list_recent_jobs()` alimenta o seletor de livros recentes com acesso direto ao Leitor ao Vivo.
+  - Multi-seleção e drag-and-drop de vários livros para tradução sequencial com compartilhamento opcional do glossário da série.
+- **Estimador de Tokens & Cache (`estimate_translation_workload`):** calcula previamente blocos em cache, blocos pendentes, caracteres, requisições estimadas e tokens de entrada/saída.
+- **Inspeção Interativa de QA (`QAInspectionDialog`), Segurança e Paridade:**
+  - Revisão visual e edição manual (`manual=1`) de segmentos sinalizados antes da retradução cirúrgica; validação de contagem de tags `<tN>`/`</tN>` e termos do glossário não traduzidos em `qa.py`.
+  - Proteção contra Zip Slip em `epub_processor.py`, integração completa de MOBI/AZW3 (hash original, unidades, preview e análise), extração real de `<em>`/`<i>` em `book_analyzer.py`, cache de regex compilados em `glossary.py`, contexto no `HybridTranslator`, contabilização real de tokens, aviso de PDF escaneado e paridade completa de flags em `cli.py`.

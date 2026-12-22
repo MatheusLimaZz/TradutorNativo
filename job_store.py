@@ -364,6 +364,39 @@ class JobStore:
             cols = ["chapter", "idx", "source_text", "cache_key"]
             return [dict(zip(cols, row)) for row in cur.fetchall()]
 
+    def list_recent_jobs(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Return recent translation jobs ordered by updated_at DESC with chapter completion counts."""
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                SELECT
+                    j.job_id,
+                    j.book_hash,
+                    j.input_path,
+                    j.output_path,
+                    j.engine,
+                    j.model,
+                    j.src_lang,
+                    j.tgt_lang,
+                    j.total_chapters,
+                    COALESCE(SUM(CASE WHEN c.status = 'done' THEN 1 ELSE 0 END), 0) AS done_chapters,
+                    j.status,
+                    j.updated_at
+                FROM jobs j
+                LEFT JOIN job_chapters c ON j.job_id = c.job_id
+                GROUP BY j.job_id
+                ORDER BY j.updated_at DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            )
+            cols = [
+                "job_id", "book_hash", "input_path", "output_path",
+                "engine", "model", "src_lang", "tgt_lang",
+                "total_chapters", "done_chapters", "status", "updated_at",
+            ]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+
     def close(self) -> None:
         with self._lock:
             try:

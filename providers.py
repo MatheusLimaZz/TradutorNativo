@@ -115,6 +115,18 @@ DEFAULT_PROFILES: list[ProviderProfile] = [
         reasoning_effort="none",
     ),
     ProviderProfile(
+        id="gemini_flash_lite",
+        name="Google Gemini Flash-Lite (Tier Gratuito /v1)",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        model="gemini-3.5-flash-lite",
+        cache_namespace="openai:gemini-flash-lite",
+        workers=2,
+        max_batch_chars=12000,
+        max_batch_items=50,
+        compact_format=True,
+        reasoning_effort="none",
+    ),
+    ProviderProfile(
         id="groq",
         name="Groq Cloud (Nuvem /v1)",
         base_url="https://api.groq.com/openai/v1",

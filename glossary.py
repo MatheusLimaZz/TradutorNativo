@@ -38,15 +38,21 @@ class GlossaryEntry:
 class Glossary:
     entries: list[GlossaryEntry] = field(default_factory=list)
     global_rules: list[str] = field(default_factory=list)
+    _compiled_sig: Any = field(default=None, init=False, repr=False, compare=False)
+    _compiled_entries: list[tuple[str, Optional[re.Pattern], GlossaryEntry]] = field(
+        default_factory=list, init=False, repr=False, compare=False
+    )
 
     def is_empty(self) -> bool:
         return not self.entries and not self.global_rules
 
-    def relevant_for(self, text: str) -> list[GlossaryEntry]:
-        """Return entries that appear in the given text, sorted by longest term first."""
-        if not text or not self.entries:
-            return []
-        matched: list[GlossaryEntry] = []
+    def _get_compiled_entries(self) -> list[tuple[str, Optional[re.Pattern], GlossaryEntry]]:
+        """Compile and cache case-insensitive word-boundary patterns sorted by longest source first."""
+        sig = tuple(e.source for e in self.entries)
+        if self._compiled_sig == sig:
+            return self._compiled_entries
+
+        compiled: list[tuple[str, Optional[re.Pattern], GlossaryEntry]] = []
         sorted_entries = sorted(self.entries, key=lambda e: len(e.source), reverse=True)
         for entry in sorted_entries:
             src = entry.source.strip()
@@ -59,11 +65,26 @@ class Glossary:
             if re.search(r"\w$", src):
                 pattern += r"\b"
             try:
-                if re.search(pattern, text):
-                    matched.append(entry)
+                cre: Optional[re.Pattern] = re.compile(pattern)
             except re.error:
-                if src.lower() in text.lower():
-                    matched.append(entry)
+                cre = None
+            compiled.append((src.lower(), cre, entry))
+
+        self._compiled_entries = compiled
+        self._compiled_sig = sig
+        return compiled
+
+    def relevant_for(self, text: str) -> list[GlossaryEntry]:
+        """Return entries that appear in the given text, sorted by longest term first."""
+        if not text or not self.entries:
+            return []
+        text_low = text.lower()
+        matched: list[GlossaryEntry] = []
+        for src_low, cre, entry in self._get_compiled_entries():
+            if src_low not in text_low:
+                continue
+            if cre is None or cre.search(text):
+                matched.append(entry)
         return matched
 
     def relevant_for_batch(self, texts: list[str]) -> list[GlossaryEntry]:

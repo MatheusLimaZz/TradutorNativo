@@ -15,7 +15,7 @@ SUPPORTED_EXTENSIONS = {".epub", ".pdf", ".mobi", ".azw3"}
 
 
 def list_book_units(input_path: str) -> list[dict[str, Any]]:
-    """Inspect book units (chapters for EPUB, pages for PDF)."""
+    """Inspect book units (chapters for EPUB/MOBI/AZW3, pages for PDF)."""
     ext = os.path.splitext(input_path)[1].lower()
     if ext == ".epub":
         from epub_processor import list_epub_units
@@ -23,6 +23,9 @@ def list_book_units(input_path: str) -> list[dict[str, Any]]:
     if ext == ".pdf":
         from pdf_processor import list_pdf_units
         return list_pdf_units(input_path)
+    if ext in (".mobi", ".azw3"):
+        from mobi_processor import list_mobi_units
+        return list_mobi_units(input_path)
     return []
 
 
@@ -35,6 +38,9 @@ def extract_preview_snippet(input_path: str, min_chars: int = 200) -> str:
     if ext == ".pdf":
         from pdf_processor import extract_pdf_preview_snippet
         return extract_pdf_preview_snippet(input_path, min_chars=min_chars)
+    if ext in (".mobi", ".azw3"):
+        from mobi_processor import extract_mobi_preview_snippet
+        return extract_mobi_preview_snippet(input_path, min_chars=min_chars)
     return ""
 
 
@@ -122,3 +128,85 @@ def export_partial(
         chapter_range=chapter_range,
         skip_non_narrative=skip_non_narrative,
     )
+
+
+def estimate_translation_workload(
+    input_path: str,
+    translator: BaseTranslator,
+    chapter_range: Optional[tuple[int, int]] = None,
+    skip_non_narrative: bool = False,
+) -> dict[str, int]:
+    """Estimate cached vs uncached segments, characters, API requests, and tokens before translating."""
+    from chapter_runner import is_unit_included
+
+    ext = os.path.splitext(input_path)[1].lower()
+    if ext == ".epub":
+        from epub_processor import collect_epub_units_for_estimate
+        units = collect_epub_units_for_estimate(input_path)
+    elif ext == ".pdf":
+        from pdf_processor import collect_pdf_units_for_estimate
+        units = collect_pdf_units_for_estimate(input_path)
+    elif ext in (".mobi", ".azw3"):
+        from mobi_processor import collect_mobi_units_for_estimate
+        units = collect_mobi_units_for_estimate(input_path)
+    else:
+        units = []
+
+    included = [
+        u for u in units
+        if is_unit_included(u, chapter_range=chapter_range, skip_non_narrative=skip_non_narrative)
+    ]
+
+    all_texts: list[str] = []
+    keys: list[str] = []
+    for u in included:
+        for txt in u.texts:
+            if txt and txt.strip():
+                all_texts.append(txt)
+                keys.append(translator.cache_key_for(txt))
+
+    cached_map = translator.cache.get_many(keys) if keys else {}
+    cached_segments = 0
+    uncached_segments = 0
+    uncached_unique_texts: dict[str, str] = {}
+    for txt, key in zip(all_texts, keys):
+        if key in cached_map:
+            cached_segments += 1
+        else:
+            uncached_segments += 1
+            uncached_unique_texts.setdefault(key, txt.strip())
+
+    unique_list = list(uncached_unique_texts.values())
+    uncached_chars = sum(len(t) for t in unique_list)
+
+    max_batch_items = max(1, int(getattr(translator, "max_batch_items", getattr(translator, "MAX_BATCH_ITEMS", 20))))
+    max_batch_chars = max(500, int(getattr(translator, "max_batch_chars", getattr(translator, "MAX_BATCH_CHARS", 3200))))
+    est_requests = 0
+    if unique_list:
+        cur_items = 0
+        cur_chars = 0
+        est_requests = 1
+        for t in unique_list:
+            t_len = len(t)
+            if cur_items > 0 and (cur_items >= max_batch_items or cur_chars + t_len > max_batch_chars):
+                est_requests += 1
+                cur_items = 0
+                cur_chars = 0
+            cur_items += 1
+            cur_chars += t_len
+
+    est_input_tokens = int(uncached_chars / 3.8) + (est_requests * 180) if unique_list else 0
+    est_output_tokens = int(uncached_chars / 3.2) if unique_list else 0
+
+    return {
+        "total_units": len(units),
+        "included_units": len(included),
+        "total_segments": len(all_texts),
+        "cached_segments": cached_segments,
+        "uncached_segments": uncached_segments,
+        "uncached_unique": len(unique_list),
+        "uncached_chars": uncached_chars,
+        "est_input_tokens": est_input_tokens,
+        "est_output_tokens": est_output_tokens,
+        "est_requests": est_requests,
+    }

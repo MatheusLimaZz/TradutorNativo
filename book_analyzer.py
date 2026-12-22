@@ -105,9 +105,11 @@ class AnalysisResult:
     top_terms: list[TermOccurrence]
 
 
-def _extract_raw_texts(file_path: str) -> list[str]:
+def _extract_texts_and_emphasis(file_path: str) -> tuple[list[str], list[tuple[str, str]]]:
+    """Extract plain block texts and (emphasized_term, context) pairs from EPUB, PDF, or MOBI/AZW3."""
     ext = os.path.splitext(file_path)[1].lower()
     texts: list[str] = []
+    emphasis_pairs: list[tuple[str, str]] = []
     if ext == ".epub":
         try:
             import zipfile
@@ -122,8 +124,13 @@ def _extract_raw_texts(file_path: str) -> list[str]:
                             ["p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote"]
                         ):
                             txt = tag.get_text(" ", strip=True)
-                            if txt:
-                                texts.append(txt)
+                            if not txt:
+                                continue
+                            texts.append(txt)
+                            for em_tag in tag.find_all(["em", "i"]):
+                                em_clean = em_tag.get_text(" ", strip=True)
+                                if 2 <= len(em_clean) <= 40 and not _is_noisy_term(em_clean):
+                                    emphasis_pairs.append((em_clean, txt[:180]))
         except Exception:
             pass
     elif ext == ".pdf":
@@ -131,14 +138,36 @@ def _extract_raw_texts(file_path: str) -> list[str]:
             import pymupdf as fitz
 
             doc = fitz.open(file_path)
-            for page in doc:
-                txt = page.get_text()
-                for line in txt.split("\n\n"):
-                    s = line.strip()
-                    if s:
-                        texts.append(s)
+            try:
+                for page in doc:
+                    txt = page.get_text()
+                    for line in txt.split("\n\n"):
+                        s = line.strip()
+                        if s:
+                            texts.append(s)
+            finally:
+                doc.close()
         except Exception:
             pass
+    elif ext in (".mobi", ".azw3"):
+        import shutil
+        import tempfile
+        from mobi_processor import extract_mobi_to_epub
+
+        temp_dir = tempfile.mkdtemp(prefix="analyzer_mobi_")
+        try:
+            temp_epub = os.path.join(temp_dir, "book.epub")
+            extract_mobi_to_epub(file_path, temp_epub)
+            return _extract_texts_and_emphasis(temp_epub)
+        except Exception:
+            pass
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+    return texts, emphasis_pairs
+
+
+def _extract_raw_texts(file_path: str) -> list[str]:
+    texts, _emphasis = _extract_texts_and_emphasis(file_path)
     return texts
 
 
@@ -152,11 +181,19 @@ def analyze_book(
         raise FileNotFoundError(f"Arquivo não encontrado: {file_path}")
 
     book_hash = compute_file_hash(file_path)
-    all_texts = _extract_raw_texts(file_path)
+    all_texts, emphasis_pairs = _extract_texts_and_emphasis(file_path)
 
     freq_counter: Counter[str] = Counter()
     term_contexts: dict[str, list[str]] = defaultdict(list)
     category_hints: dict[str, str] = {}
+
+    # 0. Register DOM-extracted emphasized terms (<em>/<i>) from EPUB/MOBI
+    for em_clean, ctx in emphasis_pairs:
+        if 2 <= len(em_clean) <= 40 and not _is_noisy_term(em_clean):
+            freq_counter[em_clean] += 2
+            category_hints[em_clean] = "emphasis"
+            if len(term_contexts[em_clean]) < max_contexts:
+                term_contexts[em_clean].append(ctx)
 
     for raw_text in all_texts:
         if not raw_text or not raw_text.strip():
@@ -164,10 +201,10 @@ def analyze_book(
 
         clean_text = raw_text.strip()
 
-        # 1. Extract emphasized terms (HTML tags like <em>...</em>)
+        # 1. Extract emphasized terms if inline HTML tags remain
         for em in EMPHASIS_REGEX.findall(clean_text):
             em_clean = em.strip()
-            if 2 <= len(em_clean) <= 40 and not em_clean.isnumeric():
+            if 2 <= len(em_clean) <= 40 and not _is_noisy_term(em_clean):
                 freq_counter[em_clean] += 2  # Boost emphasized terms
                 category_hints[em_clean] = "emphasis"
                 if len(term_contexts[em_clean]) < max_contexts:
@@ -176,7 +213,7 @@ def analyze_book(
         # 2. Extract terms inside single quotes '...'
         for q in SINGLE_QUOTE_REGEX.findall(clean_text):
             q_clean = q.strip()
-            if 2 <= len(q_clean) <= 40 and not q_clean.isnumeric():
+            if 2 <= len(q_clean) <= 40 and not _is_noisy_term(q_clean):
                 freq_counter[q_clean] += 1
                 if q_clean not in category_hints:
                     category_hints[q_clean] = "quoted"

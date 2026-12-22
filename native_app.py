@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import replace
+import html
 import json
 import os
 import re
@@ -86,290 +87,39 @@ from translator_engine import (
     register_log_listener,
     unregister_log_listener,
 )
+from ui.dialogs import (
+    BookGlossaryDialog,
+    PreviewDialog,
+    ProviderConfigDialog,
+    QAInspectionDialog,
+)
+from ui.theme import (
+    DARK_STYLESHEET,
+    _NoWheelEventFilter,
+    format_duration,
+    format_reader_html,
+    install_no_wheel_filters,
+    resolve_clean_output_path,
+    sanitize_output_stem,
+)
+from ui.workers import (
+    AIClassifyWorker,
+    BookAnalysisWorker,
+    CalibreAddWorker,
+    EstimateWorker,
+    FetchModelsWorker,
+    OllamaPullWorker,
+    PartialExportWorker,
+    PreviewWorker,
+    QARetranslateWorker,
+    StatusWorker,
+    TranslationWorker,
+    _build_translator_from_settings,
+)
 
 APP_DIR = get_data_dir()
 DEFAULT_OUTPUT_DIR = get_default_output_dir()
 SETTINGS_PATH = get_settings_path()
-
-
-DARK_STYLESHEET = """
-QMainWindow, QDialog, QWidget#scrollContent {
-    background-color: #0b1120;
-    color: #e2e8f0;
-    font-family: "Segoe UI", "Inter", sans-serif;
-    font-size: 13px;
-}
-QScrollArea {
-    border: none;
-    background-color: #0b1120;
-}
-QScrollBar:vertical {
-    background: #0b1120;
-    width: 9px;
-    margin: 2px;
-    border-radius: 4px;
-}
-QScrollBar::handle:vertical {
-    background: #334155;
-    min-height: 28px;
-    border-radius: 4px;
-}
-QScrollBar::handle:vertical:hover {
-    background: #475569;
-}
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-    height: 0px;
-}
-QScrollBar:horizontal {
-    background: #0b1120;
-    height: 9px;
-    margin: 2px;
-    border-radius: 4px;
-}
-QScrollBar::handle:horizontal {
-    background: #334155;
-    min-width: 28px;
-    border-radius: 4px;
-}
-QScrollBar::handle:horizontal:hover {
-    background: #475569;
-}
-QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
-    width: 0px;
-}
-QTabWidget#mainTabs::pane {
-    border: none;
-    border-top: 1px solid #1e2d45;
-    background-color: #0b1120;
-}
-QTabBar::tab {
-    background-color: #0f172a;
-    color: #94a3b8;
-    border: 1px solid #1e2d45;
-    border-bottom: none;
-    border-top-left-radius: 9px;
-    border-top-right-radius: 9px;
-    padding: 9px 18px;
-    margin-right: 4px;
-    font-weight: 600;
-}
-QTabBar::tab:hover {
-    color: #e2e8f0;
-    background-color: #162238;
-}
-QTabBar::tab:selected {
-    background-color: #131c31;
-    color: #38bdf8;
-    border-color: #294164;
-    border-bottom: 2px solid #38bdf8;
-}
-QFrame#headerCard {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #111b30, stop:1 #15223b);
-    border: 1px solid #233554;
-    border-radius: 14px;
-}
-QFrame#fileWarningBanner {
-    background-color: #2a1c0b;
-    border: 1px solid #d97706;
-    border-radius: 9px;
-    padding: 6px 12px;
-}
-QGroupBox {
-    background-color: #131c31;
-    border: 1px solid #22324d;
-    border-radius: 12px;
-    margin-top: 14px;
-    padding: 18px 15px 13px 15px;
-    font-weight: 600;
-    color: #e2e8f0;
-}
-QGroupBox::title {
-    subcontrol-origin: margin;
-    subcontrol-position: top left;
-    left: 14px;
-    padding: 0 8px;
-    color: #38bdf8;
-    font-size: 13px;
-    font-weight: 700;
-}
-QLabel {
-    color: #cbd5e1;
-}
-QLabel#titleLabel {
-    font-size: 20px;
-    font-weight: 700;
-    color: #f8fafc;
-}
-QLabel#subtitleLabel {
-    font-size: 12px;
-    color: #94a3b8;
-}
-QLabel#versionBadge {
-    background-color: #142847;
-    border: 1px solid #0ea5e9;
-    border-radius: 9px;
-    padding: 2px 8px;
-    font-size: 11px;
-    font-weight: 700;
-    color: #7dd3fc;
-}
-QLabel.badge {
-    background-color: #10192b;
-    border: 1px solid #293b57;
-    border-radius: 12px;
-    padding: 4px 11px;
-    font-size: 12px;
-    font-weight: 600;
-}
-QFrame#dropZone {
-    background-color: #0e1628;
-    border: 2px dashed #334a6e;
-    border-radius: 12px;
-    padding: 18px;
-}
-QFrame#dropZone:hover {
-    border-color: #38bdf8;
-    background-color: #122038;
-}
-QFrame#dropZone[dragActive="true"] {
-    border-color: #22c55e;
-    background-color: #122a36;
-}
-QLineEdit, QComboBox, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox {
-    background-color: #0b1323;
-    color: #f1f5f9;
-    border: 1px solid #273854;
-    border-radius: 8px;
-    padding: 6px 10px;
-    selection-background-color: #0284c7;
-}
-QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus, QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-    border-color: #38bdf8;
-}
-QComboBox::drop-down {
-    border: none;
-    width: 24px;
-}
-QComboBox QAbstractItemView {
-    background-color: #131c31;
-    color: #f1f5f9;
-    border: 1px solid #2d4263;
-    selection-background-color: #0284c7;
-    outline: 0;
-}
-QListWidget, QTableWidget {
-    background-color: #0b1323;
-    color: #e2e8f0;
-    border: 1px solid #22324d;
-    border-radius: 8px;
-    gridline-color: #1e2d45;
-}
-QHeaderView::section {
-    background-color: #162238;
-    color: #cbd5e1;
-    border: none;
-    border-bottom: 1px solid #293b57;
-    padding: 6px 8px;
-    font-weight: 600;
-}
-QSplitter::handle {
-    background-color: #1e2d45;
-    width: 3px;
-}
-QPushButton {
-    background-color: #162238;
-    color: #e2e8f0;
-    border: 1px solid #2d4263;
-    border-radius: 8px;
-    padding: 7px 14px;
-    font-weight: 600;
-}
-QPushButton:hover:enabled {
-    border-color: #38bdf8;
-    background-color: #1d2d4a;
-    color: #ffffff;
-}
-QPushButton:pressed:enabled {
-    background-color: #131f35;
-}
-QPushButton:disabled {
-    opacity: 0.45;
-    color: #64748b;
-}
-QPushButton#btnPrimary {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #38bdf8, stop:1 #0ea5e9);
-    color: #06253a;
-    border: none;
-    padding: 10px 20px;
-    font-size: 14px;
-    font-weight: 700;
-}
-QPushButton#btnPrimary:hover:enabled {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #7dd3fc, stop:1 #38bdf8);
-    color: #06253a;
-}
-QPushButton#btnSuccess {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #22c55e, stop:1 #16a34a);
-    color: #042812;
-    border: none;
-    font-weight: 700;
-}
-QPushButton#btnSuccess:hover:enabled {
-    background-color: #4ade80;
-    color: #042812;
-}
-QPushButton#btnInfo {
-    background-color: #152c47;
-    color: #7dd3fc;
-    border: 1px solid #0284c7;
-}
-QPushButton#btnInfo:hover:enabled {
-    background-color: #1c3b5e;
-    border-color: #38bdf8;
-}
-QPushButton#btnCalibre {
-    background-color: #142a2e;
-    color: #6ee7b7;
-    border: 1px solid #10b981;
-}
-QPushButton#btnCalibre:hover:enabled {
-    background-color: #18383d;
-    border-color: #34d399;
-}
-QPushButton#btnWarning {
-    background-color: #3b260b;
-    color: #fde68a;
-    border: 1px solid #d97706;
-}
-QPushButton#btnWarning:hover:enabled {
-    background-color: #543710;
-}
-QPushButton#btnDanger {
-    background-color: #3b1518;
-    color: #fca5a5;
-    border: 1px solid #991b1b;
-}
-QPushButton#btnDanger:hover:enabled {
-    background-color: #5c1c20;
-}
-QCheckBox, QRadioButton {
-    color: #e2e8f0;
-    spacing: 8px;
-}
-QProgressBar {
-    background-color: #0b1323;
-    border: 1px solid #273854;
-    border-radius: 8px;
-    height: 20px;
-    text-align: center;
-    color: #f8fafc;
-    font-weight: 700;
-}
-QProgressBar::chunk {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0284c7, stop:0.55 #38bdf8, stop:1 #22c55e);
-    border-radius: 7px;
-}
-"""
 
 
 def load_settings() -> dict[str, Any]:
@@ -397,26 +147,6 @@ def save_settings(updates: dict[str, Any]) -> None:
         pass
 
 
-def sanitize_output_stem(stem: str) -> str:
-    """Clean noisy library/archive suffixes (e.g. Anna's Archive hashes) from output filenames."""
-    clean = (stem or "").strip()
-    if not clean:
-        return "livro"
-    # Strip trailing archive attribution & md5/hash blocks like "-- 3e83e15b... -- Anna’s Archive"
-    clean = re.sub(r"\s*--\s*(?:anna[’']s archive|z-?lib(?:rary)?|libgen|oceanofpdf).*$", "", clean, flags=re.IGNORECASE)
-    clean = re.sub(r"\s*\((?:z-?library|anna[’']s archive)\)\s*$", "", clean, flags=re.IGNORECASE)
-    clean = re.sub(r"\s*--\s*[0-9a-f]{16,}\s*$", "", clean, flags=re.IGNORECASE)
-    # Strip existing translated/partial/chapter-range suffixes so outputs do not double up
-    clean = re.sub(r"(?:_(?:traduzido|parcial|pt[-_]?br)|_cap\d+-\d+)+$", "", clean, flags=re.IGNORECASE)
-    clean = re.sub(r"[\\/:*?\"<>|]+", " ", clean)
-    clean = re.sub(r"\s*(?:--\s*){2,}", " -- ", clean)
-    clean = re.sub(r"\s{2,}", " ", clean).strip(" -_.")
-    if len(clean) > 80:
-        truncated = clean[:80].rsplit(" ", 1)[0].strip(" -_.")
-        clean = truncated if len(truncated) >= 24 else clean[:80].strip(" -_.")
-    return clean or (stem.strip(" -_.") or "livro")
-
-
 def is_likely_already_translated(path: str) -> tuple[bool, str]:
     """Detect whether the selected input file appears to be an already-translated export."""
     if not path:
@@ -435,1112 +165,9 @@ def is_likely_already_translated(path: str) -> tuple[bool, str]:
     return False, ""
 
 
-def resolve_clean_output_path(
-    output_dir: str,
-    stem: str,
-    out_ext: str,
-    chapter_range: Optional[tuple[int, int]] = None,
-) -> str:
-    os.makedirs(output_dir, exist_ok=True)
-    stem = sanitize_output_stem(stem)
-    suffix = f"_cap{chapter_range[0]}-{chapter_range[1]}" if chapter_range else ""
-    candidate = os.path.join(output_dir, f"{stem}_traduzido{suffix}{out_ext}")
-    if not os.path.exists(candidate):
-        return candidate
-    try:
-        with open(candidate, "r+b"):
-            return candidate
-    except OSError:
-        pass
-    counter = 1
-    while True:
-        alt = os.path.join(output_dir, f"{stem}_traduzido{suffix}_{counter}{out_ext}")
-        if not os.path.exists(alt):
-            return alt
-        try:
-            with open(alt, "r+b"):
-                return alt
-        except OSError:
-            counter += 1
-
-
-def format_duration(seconds: float) -> str:
-    secs = max(0, int(seconds))
-    mins, rem = divmod(secs, 60)
-    hours, mins = divmod(mins, 60)
-    if hours > 0:
-        return f"{hours}h {mins:02d}m {rem:02d}s"
-    if mins > 0:
-        return f"{mins}m {rem:02d}s"
-    return f"{rem}s"
-
-
-class _NoWheelEventFilter(QObject):
-    """Block accidental mouse-wheel value changes on closed combos and spinboxes."""
-
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if event.type() == QEvent.Type.Wheel:
-            if isinstance(watched, QComboBox):
-                view = watched.view()
-                if view is None or not view.isVisible():
-                    event.ignore()
-                    return True
-            elif isinstance(watched, (QSpinBox, QDoubleSpinBox)):
-                event.ignore()
-                return True
-        return super().eventFilter(watched, event)
-
-
-def install_no_wheel_filters(root: QObject) -> _NoWheelEventFilter:
-    """Attach a shared wheel-guard filter to all QComboBox/QSpinBox children of root."""
-    filt = getattr(root, "_no_wheel_filter", None)
-    if filt is None:
-        filt = _NoWheelEventFilter(root)
-        setattr(root, "_no_wheel_filter", filt)
-    for cls in (QComboBox, QSpinBox, QDoubleSpinBox):
-        for widget in root.findChildren(cls):
-            widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-            widget.installEventFilter(filt)
-    return filt
-
-
-class StatusWorker(QObject):
-    status_ready = Signal(dict)
-
-    def __init__(self, ollama_url: str, lmstudio_url: str, cache: TranslationCache) -> None:
-        super().__init__()
-        self.ollama_url = ollama_url
-        self.lmstudio_url = lmstudio_url
-        self.cache = cache
-        self._running = False
-
-    def isRunning(self) -> bool:
-        return self._running
-
-    def start(self) -> None:
-        self._running = True
-        t = threading.Thread(target=self.run, daemon=True)
-        t.start()
-
-    def run(self) -> None:
-        try:
-            local_info = discover_local_servers(self.ollama_url, self.lmstudio_url)
-            ebook_convert = find_ebook_convert()
-            cache_count = self.cache.count()
-
-            self.status_ready.emit(
-                {
-                    "ollama": local_info["ollama"],
-                    "lmstudio": local_info["lmstudio"],
-                    "discovered_ports": local_info["discovered_ports"],
-                    "all_local_online": local_info["all_local_online"],
-                    "servers": local_info["servers"],
-                    "calibre_found": bool(ebook_convert),
-                    "cache_segments": cache_count,
-                }
-            )
-        finally:
-            self._running = False
-
-
-class PartialExportWorker(QObject):
-    export_ok = Signal(str)
-    export_failed = Signal(str)
-
-    def __init__(
-        self,
-        input_path: str,
-        output_path: str,
-        base_translator: BaseTranslator,
-        cache: TranslationCache,
-        bilingual: bool,
-        mobi_output_format: str,
-        chapter_range: Optional[tuple[int, int]] = None,
-        skip_non_narrative: bool = False,
-    ) -> None:
-        super().__init__()
-        self.input_path = input_path
-        self.output_path = output_path
-        self.base_translator = base_translator
-        self.cache = cache
-        self.bilingual = bilingual
-        self.mobi_output_format = mobi_output_format
-        self.chapter_range = chapter_range
-        self.skip_non_narrative = skip_non_narrative
-        self._running = False
-
-    def isRunning(self) -> bool:
-        return self._running
-
-    def start(self) -> None:
-        self._running = True
-        t = threading.Thread(target=self.run, daemon=True)
-        t.start()
-
-    def run(self) -> None:
-        try:
-            res_path = export_partial(
-                input_path=self.input_path,
-                output_path=self.output_path,
-                base_translator=self.base_translator,
-                cache=self.cache,
-                bilingual=self.bilingual,
-                mobi_output_format=self.mobi_output_format,
-                chapter_range=self.chapter_range,
-                skip_non_narrative=self.skip_non_narrative,
-            )
-            self.export_ok.emit(res_path)
-        except Exception as exc:
-            self.export_failed.emit(str(exc))
-        finally:
-            self._running = False
-
-
-class OllamaPullWorker(QObject):
-    progress_update = Signal(str, int)
-    pull_finished = Signal(bool, str)
-
-    def __init__(self, base_url: str, model_name: str) -> None:
-        super().__init__()
-        self.base_url = base_url
-        self.model_name = model_name
-        self._running = False
-
-    def isRunning(self) -> bool:
-        return self._running
-
-    def start(self) -> None:
-        self._running = True
-        t = threading.Thread(target=self.run, daemon=True)
-        t.start()
-
-    def run(self) -> None:
-        try:
-            last_pct = 0
-            for evt in OllamaTranslator.pull_model_stream(self.base_url, self.model_name):
-                if evt.get("error"):
-                    self.pull_finished.emit(False, str(evt["error"]))
-                    return
-                status_text = evt.get("status", "Baixando...")
-                total = evt.get("total") or 0
-                completed = evt.get("completed") or 0
-                if total > 0:
-                    last_pct = max(0, min(100, int((completed / total) * 100)))
-                self.progress_update.emit(status_text, last_pct)
-            self.pull_finished.emit(True, f"Modelo {self.model_name} instalado e pronto!")
-        except Exception as exc:
-            self.pull_finished.emit(False, f"Erro ao baixar {self.model_name}: {exc}")
-        finally:
-            self._running = False
-
-
-class CalibreAddWorker(QObject):
-    add_finished = Signal(bool, str)
-
-    def __init__(self, book_path: str) -> None:
-        super().__init__()
-        self.book_path = book_path
-        self._running = False
-
-    def isRunning(self) -> bool:
-        return self._running
-
-    def start(self) -> None:
-        self._running = True
-        t = threading.Thread(target=self.run, daemon=True)
-        t.start()
-
-    def run(self) -> None:
-        try:
-            ok, msg = add_book_to_calibre(self.book_path)
-            self.add_finished.emit(ok, msg)
-        except Exception as exc:
-            self.add_finished.emit(False, str(exc))
-        finally:
-            self._running = False
-
-
-def _build_translator_from_settings(
-    settings: dict[str, Any],
-    cache: TranslationCache,
-) -> BaseTranslator:
-    """Construct a translator instance from a translation settings snapshot."""
-    return build_translator(
-        engine=settings["engine"],
-        source_lang=settings["source_lang"],
-        target_lang=settings["target_lang"],
-        ollama_url=settings.get("ollama_url", OllamaTranslator.DEFAULT_URL),
-        ollama_model=settings.get("ollama_model", "qwen2.5:7b"),
-        lmstudio_url=settings.get("lmstudio_url", LMStudioTranslator.DEFAULT_URL),
-        lmstudio_model=settings.get("lmstudio_model", "local-model"),
-        glossary=settings.get("glossary", ""),
-        cache=cache,
-        provider_profile=settings.get("provider_profile"),
-        editorial_ptbr=settings.get("editorial_ptbr", False),
-        use_context=settings.get("use_context", True),
-    )
-
-
-class TranslationWorker(QThread):
-    progress_changed = Signal(int, int, str)
-    chapter_done = Signal(int)
-    glossary_updated = Signal(object)
-    log_added = Signal(str)
-    finished_ok = Signal(str)
-    cancelled = Signal()
-    failed = Signal(str)
-
-    def __init__(
-        self,
-        input_path: str,
-        output_path: str,
-        settings: dict[str, Any],
-        cache: TranslationCache,
-    ) -> None:
-        super().__init__()
-        self.input_path = input_path
-        self.output_path = output_path
-        self.settings = settings
-        self.cache = cache
-        self.job_store = JobStore(self.cache.db_path)
-        self.cancel_event = threading.Event()
-        self._last_log_msg = ""
-
-    def request_cancel(self) -> None:
-        self.cancel_event.set()
-
-    def _emit_log(self, msg: str) -> None:
-        if msg == self._last_log_msg:
-            return
-        self._last_log_msg = msg
-        ts = time.strftime("%H:%M:%S")
-        self.log_added.emit(f"[{ts}] {msg}")
-
-    def run(self) -> None:
-        register_log_listener(self._emit_log)
-        try:
-            book_hash = self.settings.get("book_hash") or ""
-            if self.settings.get("auto_glossary", False) and book_hash:
-                existing_gloss = load_book_glossary(book_hash)
-                if existing_gloss.is_empty():
-                    self.progress_changed.emit(0, 100, "Analisando livro e gerando glossário automático...")
-                    llm_prof = (
-                        self.settings.get("provider_profile")
-                        if self.settings["engine"] in ("openai_compat", "hybrid", "local_llm")
-                        else None
-                    )
-                    generated = auto_generate_book_glossary(
-                        self.input_path,
-                        book_hash,
-                        profile=llm_prof,
-                        max_terms=60,
-                        progress_cb=self._emit_log,
-                    )
-                    quick_notes = (self.settings.get("quick_glossary") or "").strip()
-                    if quick_notes:
-                        generated.merge(Glossary.from_text(quick_notes), overwrite=True)
-                    self.settings["glossary"] = generated
-                    self.glossary_updated.emit(generated)
-                else:
-                    self._emit_log(
-                        f"[Glossário Auto] Reutilizando glossário salvo ({len(existing_gloss.entries)} termos) — cache preservado."
-                    )
-
-            self._emit_log(f"Iniciando tradução com motor '{self.settings['engine']}'...")
-            translator = _build_translator_from_settings(self.settings, self.cache)
-
-            def _on_progress(current: int, total: int, message: str) -> None:
-                self.progress_changed.emit(int(current), max(1, int(total)), message)
-                self._emit_log(message)
-
-            final_path = translate_book(
-                input_path=self.input_path,
-                output_path=self.output_path,
-                translator=translator,
-                bilingual=self.settings["bilingual"],
-                mobi_output_format=self.settings["mobi_output_format"],
-                progress_callback=_on_progress,
-                cancel_check=self.cancel_event.is_set,
-                job_store=self.job_store,
-                chapter_range=self.settings.get("chapter_range"),
-                chapter_done_cb=self.chapter_done.emit,
-                skip_non_narrative=bool(self.settings.get("skip_non_narrative", False)),
-            )
-
-            self._emit_log(f"Concluído! Arquivo salvo em: {final_path}")
-            self.finished_ok.emit(final_path)
-
-        except TranslationCancelled:
-            self._emit_log("Tradução pausada/cancelada. Todo o progresso já feito foi salvo no cache.")
-            self.cancelled.emit()
-        except Exception as exc:
-            self._emit_log(f"ERRO: {exc}")
-            self.failed.emit(str(exc))
-        finally:
-            unregister_log_listener(self._emit_log)
-
-
-class QARetranslateWorker(QThread):
-    """Surgical worker that retranslates only QA-flagged segments and rebuilds output from cache."""
-
-    progress_changed = Signal(int, int, str)
-    log_added = Signal(str)
-    finished_ok = Signal(str)
-    cancelled = Signal()
-    failed = Signal(str)
-
-    def __init__(
-        self,
-        input_path: str,
-        output_path: str,
-        settings: dict[str, Any],
-        cache: TranslationCache,
-        problematic_segments: list[dict[str, Any]],
-    ) -> None:
-        super().__init__()
-        self.input_path = input_path
-        self.output_path = output_path
-        self.settings = settings
-        self.cache = cache
-        self.problematic_segments = problematic_segments
-        self.cancel_event = threading.Event()
-        self._last_log_msg = ""
-
-    def request_cancel(self) -> None:
-        self.cancel_event.set()
-
-    def _emit_log(self, msg: str) -> None:
-        if msg == self._last_log_msg:
-            return
-        self._last_log_msg = msg
-        ts = time.strftime("%H:%M:%S")
-        self.log_added.emit(f"[{ts}] {msg}")
-
-    def run(self) -> None:
-        register_log_listener(self._emit_log)
-        try:
-            keys_to_delete = [p["cache_key"] for p in self.problematic_segments if p.get("cache_key")]
-            if keys_to_delete:
-                self.cache.delete_many(keys_to_delete, preserve_manual=True)
-
-            translator = _build_translator_from_settings(self.settings, self.cache)
-
-            seen_srcs: set[str] = set()
-            unique_srcs: list[str] = []
-            for p in self.problematic_segments:
-                src = p.get("src") or ""
-                if src.strip() and src not in seen_srcs:
-                    seen_srcs.add(src)
-                    unique_srcs.append(src)
-
-            total = max(1, len(unique_srcs))
-            self._emit_log(
-                f"[QA Cirúrgico] Retraduzindo exclusivamente {len(unique_srcs)} segmento(s) problemático(s) (restante preservado no cache)..."
-            )
-            self.progress_changed.emit(0, total, f"QA Cirúrgico: retraduzindo {len(unique_srcs)} trecho(s)...")
-
-            if unique_srcs:
-                def _on_qa_progress(done: int, tot: int) -> None:
-                    self.progress_changed.emit(
-                        int(done),
-                        max(1, int(tot)),
-                        f"QA Cirúrgico: {done}/{tot} trechos...",
-                    )
-
-                translator.translate_batch(
-                    unique_srcs,
-                    cancel_check=self.cancel_event.is_set,
-                    progress_cb=_on_qa_progress,
-                )
-
-            if self.cancel_event.is_set():
-                raise TranslationCancelled("Retradução QA cancelada pelo usuário.")
-
-            self.progress_changed.emit(total, total, "Reconstruindo livro atualizado a partir do cache...")
-            final_path = export_partial(
-                input_path=self.input_path,
-                output_path=self.output_path,
-                base_translator=translator,
-                cache=self.cache,
-                bilingual=bool(self.settings.get("bilingual", False)),
-                mobi_output_format=self.settings.get("mobi_output_format", "mobi"),
-                chapter_range=self.settings.get("chapter_range"),
-                skip_non_narrative=bool(self.settings.get("skip_non_narrative", False)),
-            )
-            self._emit_log(f"[QA Cirúrgico] Concluído! Arquivo atualizado em: {final_path}")
-            self.finished_ok.emit(final_path)
-        except TranslationCancelled:
-            self._emit_log("[QA Cirúrgico] Pausado/cancelado — progresso parcial salvo no cache.")
-            self.cancelled.emit()
-        except Exception as exc:
-            self._emit_log(f"[QA Cirúrgico] ERRO: {exc}")
-            self.failed.emit(str(exc))
-        finally:
-            unregister_log_listener(self._emit_log)
-
-
-class ProviderConfigDialog(QDialog):
-    """Dialog for configuring OpenAI-compatible and cloud LLM providers."""
-
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Gerenciar Perfis de Provedores de IA (/v1)")
-        self.resize(780, 620)
-        self.profiles: list[ProviderProfile] = load_profiles()
-        self.current_index: int = -1
-        self._init_ui()
-        self._load_list()
-
-    def _init_ui(self) -> None:
-        main_layout = QVBoxLayout(self)
-        content_layout = QHBoxLayout()
-
-        # Left list
-        left_layout = QVBoxLayout()
-        self.list_widget = QListWidget()
-        self.list_widget.currentRowChanged.connect(self._on_profile_selected)
-        left_layout.addWidget(self.list_widget)
-
-        btns_list_row = QHBoxLayout()
-        self.btn_new = QPushButton("Novo Perfil")
-        self.btn_new.clicked.connect(self._create_new_profile)
-        self.btn_delete = QPushButton("Excluir")
-        self.btn_delete.clicked.connect(self._delete_profile)
-        self.btn_reset = QPushButton("Padrões")
-        self.btn_reset.clicked.connect(self._reset_defaults)
-        btns_list_row.addWidget(self.btn_new)
-        btns_list_row.addWidget(self.btn_delete)
-        btns_list_row.addWidget(self.btn_reset)
-        left_layout.addLayout(btns_list_row)
-        content_layout.addLayout(left_layout, 1)
-
-        # Right form
-        form_group = QGroupBox("Configurações do Perfil")
-        form_layout = QFormLayout(form_group)
-        form_layout.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
-
-        self.edit_name = QLineEdit()
-        self.edit_url = QLineEdit()
-        self.edit_key = QLineEdit()
-        self.edit_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.chk_show_key = QCheckBox("Exibir chave")
-        self.chk_show_key.toggled.connect(
-            lambda shown: self.edit_key.setEchoMode(
-                QLineEdit.EchoMode.Normal if shown else QLineEdit.EchoMode.Password
-            )
-        )
-        key_layout = QHBoxLayout()
-        key_layout.addWidget(self.edit_key, 1)
-        key_layout.addWidget(self.chk_show_key)
-
-        model_layout = QHBoxLayout()
-        self.combo_model = QComboBox()
-        self.combo_model.setEditable(True)
-        self.btn_fetch_models = QPushButton("Buscar Modelos")
-        self.btn_fetch_models.clicked.connect(self._fetch_models)
-        model_layout.addWidget(self.combo_model, 1)
-        model_layout.addWidget(self.btn_fetch_models)
-
-        self.spin_workers = QSpinBox()
-        self.spin_workers.setRange(1, 16)
-        self.spin_workers.setValue(1)
-
-        self.spin_temp = QDoubleSpinBox()
-        self.spin_temp.setRange(0.0, 1.0)
-        self.spin_temp.setSingleStep(0.05)
-        self.spin_temp.setValue(0.2)
-
-        self.spin_batch_items = QSpinBox()
-        self.spin_batch_items.setRange(1, 200)
-        self.spin_batch_items.setValue(16)
-
-        self.spin_batch_chars = QSpinBox()
-        self.spin_batch_chars.setRange(500, 40000)
-        self.spin_batch_chars.setSingleStep(500)
-        self.spin_batch_chars.setValue(2800)
-
-        self.chk_compact = QCheckBox("Formato compacto [[N]] (mais rápido e econômico)")
-
-        self.combo_reasoning = QComboBox()
-        self.combo_reasoning.addItem("Padrão do modelo", "")
-        self.combo_reasoning.addItem("Desligado (none — mais rápido)", "none")
-        self.combo_reasoning.addItem("Mínimo (minimal)", "minimal")
-        self.combo_reasoning.addItem("Baixo (low)", "low")
-
-        self.edit_ns = QLineEdit()
-
-        form_layout.addRow("Nome:", self.edit_name)
-        form_layout.addRow("URL Base (/v1):", self.edit_url)
-        form_layout.addRow("Chave de API:", key_layout)
-        form_layout.addRow("Modelo:", model_layout)
-        form_layout.addRow("Concorrência (workers):", self.spin_workers)
-        form_layout.addRow("Máx. blocos por lote:", self.spin_batch_items)
-        form_layout.addRow("Máx. caracteres por lote:", self.spin_batch_chars)
-        form_layout.addRow("Raciocínio (Gemini/OpenAI):", self.combo_reasoning)
-        form_layout.addRow("", self.chk_compact)
-        form_layout.addRow("Temperatura:", self.spin_temp)
-        form_layout.addRow("Namespace do Cache:", self.edit_ns)
-
-        content_layout.addWidget(form_group, 2)
-        main_layout.addLayout(content_layout, 1)
-
-        bottom_row = QHBoxLayout()
-        bottom_row.addStretch(1)
-        self.btn_save = QPushButton("Salvar e Fechar")
-        self.btn_save.setObjectName("btnPrimary")
-        self.btn_save.clicked.connect(self._save_and_close)
-        self.btn_cancel = QPushButton("Cancelar")
-        self.btn_cancel.clicked.connect(self.reject)
-        bottom_row.addWidget(self.btn_save)
-        bottom_row.addWidget(self.btn_cancel)
-        main_layout.addLayout(bottom_row)
-        install_no_wheel_filters(self)
-
-    def _load_list(self) -> None:
-        self.list_widget.clear()
-        for p in self.profiles:
-            self.list_widget.addItem(f"{p.name} ({p.model})")
-        if self.profiles:
-            self.list_widget.setCurrentRow(0)
-
-    def _save_current_fields_to_profile(self) -> None:
-        if 0 <= self.current_index < len(self.profiles):
-            p = self.profiles[self.current_index]
-            p.name = self.edit_name.text().strip() or p.name
-            p.base_url = self.edit_url.text().strip() or p.base_url
-            raw_model = self.combo_model.currentText().strip().removeprefix("models/")
-            p.model = raw_model or p.model
-            p.workers = self.spin_workers.value()
-            p.max_batch_items = self.spin_batch_items.value()
-            p.max_batch_chars = self.spin_batch_chars.value()
-            p.compact_format = self.chk_compact.isChecked()
-            p.reasoning_effort = str(self.combo_reasoning.currentData() or "")
-            p.temperature = self.spin_temp.value()
-            p.cache_namespace = self.edit_ns.text().strip() or p.cache_namespace
-            key = self.edit_key.text()
-            p.set_api_key(key)
-
-    def _on_profile_selected(self, row: int) -> None:
-        if row == self.current_index:
-            return
-        self._save_current_fields_to_profile()
-        self.current_index = row
-        if 0 <= row < len(self.profiles):
-            p = self.profiles[row]
-            self.edit_name.setText(p.name)
-            self.edit_url.setText(p.base_url)
-            self.edit_key.setText(p.get_api_key())
-            self.combo_model.clear()
-            if p.model:
-                self.combo_model.addItem(p.model)
-                self.combo_model.setCurrentText(p.model)
-            self.spin_workers.setValue(p.workers)
-            self.spin_batch_items.setValue(max(1, min(200, int(getattr(p, "max_batch_items", 16)))))
-            self.spin_batch_chars.setValue(max(500, min(40000, int(getattr(p, "max_batch_chars", 2800)))))
-            self.chk_compact.setChecked(bool(getattr(p, "compact_format", False)))
-            r_eff = (getattr(p, "reasoning_effort", "") or "").strip().lower()
-            r_idx = self.combo_reasoning.findData(r_eff)
-            self.combo_reasoning.setCurrentIndex(r_idx if r_idx >= 0 else 0)
-            self.spin_temp.setValue(p.temperature)
-            self.edit_ns.setText(p.cache_namespace)
-
-    def _create_new_profile(self) -> None:
-        self._save_current_fields_to_profile()
-        import uuid
-        new_id = f"custom_{uuid.uuid4().hex[:6]}"
-        p = ProviderProfile(
-            id=new_id,
-            name="Novo Provedor",
-            base_url="https://api.openai.com/v1",
-            model="gpt-4o-mini",
-            cache_namespace=new_id,
-            workers=2,
-            max_batch_items=30,
-            max_batch_chars=6000,
-            is_custom=True,
-            compact_format=True,
-        )
-        self.profiles.append(p)
-        self._load_list()
-        self.list_widget.setCurrentRow(len(self.profiles) - 1)
-
-    def _delete_profile(self) -> None:
-        if 0 <= self.current_index < len(self.profiles):
-            p = self.profiles[self.current_index]
-            p.set_api_key("")
-            del self.profiles[self.current_index]
-            self.current_index = -1
-            self._load_list()
-
-    def _reset_defaults(self) -> None:
-        reply = QMessageBox.question(
-            self,
-            "Restaurar Padrões",
-            "Deseja restaurar a lista de perfis para os padrões de fábrica?",
-        )
-        if reply == QMessageBox.StandardButton.Yes:
-            self.profiles = reset_default_profiles()
-            self.current_index = -1
-            self._load_list()
-
-    def _fetch_models(self) -> None:
-        url = self.edit_url.text().strip()
-        key = self.edit_key.text().strip()
-        if not url:
-            QMessageBox.warning(self, "Aviso", "Informe a URL Base primeiro.")
-            return
-        self.btn_fetch_models.setEnabled(False)
-        self.btn_fetch_models.setText("Buscando...")
-        QApplication.processEvents()
-        try:
-            models = OpenAICompatibleTranslator.list_models(url, key)
-            if models:
-                prev = self.combo_model.currentText()
-                self.combo_model.clear()
-                self.combo_model.addItems(models)
-                if prev and prev in models:
-                    self.combo_model.setCurrentText(prev)
-                QMessageBox.information(
-                    self, "Sucesso", f"{len(models)} modelo(s) encontrado(s)!"
-                )
-            else:
-                QMessageBox.warning(
-                    self, "Aviso", "Nenhum modelo retornado ou servidor inacessível."
-                )
-        finally:
-            self.btn_fetch_models.setEnabled(True)
-            self.btn_fetch_models.setText("Buscar Modelos")
-
-    def _save_and_close(self) -> None:
-        self._save_current_fields_to_profile()
-        save_profiles(self.profiles)
-        self.accept()
-
-
-class PreviewWorker(QObject):
-    preview_done = Signal(str, str, float, object)
-    preview_error = Signal(str)
-
-    def __init__(self, translator: BaseTranslator, snippet: str) -> None:
-        super().__init__()
-        self.translator = translator
-        self.snippet = snippet
-        self._running = False
-
-    def isRunning(self) -> bool:
-        return self._running
-
-    def start(self) -> None:
-        self._running = True
-        t = threading.Thread(target=self.run, daemon=True)
-        t.start()
-
-    def run(self) -> None:
-        try:
-            trans_text, latency_ms, tps = self.translator.translate_preview(self.snippet)
-            self.preview_done.emit(self.snippet, trans_text, latency_ms, tps)
-        except Exception as exc:
-            self.preview_error.emit(str(exc))
-        finally:
-            self._running = False
-
-
-class PreviewDialog(QDialog):
-    def __init__(
-        self,
-        orig_text: str,
-        trans_text: str,
-        latency_ms: float,
-        tps: Optional[float],
-        parent: Optional[QWidget] = None,
-    ) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Prévia de Tradução (1 Parágrafo)")
-        self.resize(760, 480)
-        layout = QVBoxLayout(self)
-        layout.setSpacing(10)
-
-        top_row = QHBoxLayout()
-        lbl_info = QLabel("<b>Prévia de teste • Nenhum dado foi gravado no cache SQLite</b>")
-        lbl_info.setStyleSheet("color: #38bdf8;")
-        top_row.addWidget(lbl_info)
-        top_row.addStretch(1)
-
-        speed_str = f" • ~{tps:.1f} tokens/s" if tps and tps > 0 else ""
-        lbl_metrics = QLabel(f"Latência: {latency_ms:.0f} ms{speed_str}")
-        lbl_metrics.setStyleSheet(
-            "background: #162032; border: 1px solid #10b981; border-radius: 8px; padding: 4px 10px; color: #a3e635; font-weight: 600;"
-        )
-        top_row.addWidget(lbl_metrics)
-        layout.addLayout(top_row)
-
-        splitter = QSplitter(Qt.Orientation.Vertical)
-
-        group_orig = QGroupBox("Texto Original:")
-        layout_orig = QVBoxLayout(group_orig)
-        edit_orig = QTextEdit()
-        edit_orig.setPlainText(orig_text)
-        edit_orig.setReadOnly(True)
-        layout_orig.addWidget(edit_orig)
-        splitter.addWidget(group_orig)
-
-        group_trans = QGroupBox("Texto Traduzido:")
-        layout_trans = QVBoxLayout(group_trans)
-        edit_trans = QTextEdit()
-        edit_trans.setPlainText(trans_text)
-        edit_trans.setReadOnly(True)
-        layout_trans.addWidget(edit_trans)
-        splitter.addWidget(group_trans)
-
-        layout.addWidget(splitter, 1)
-
-        bottom_row = QHBoxLayout()
-        bottom_row.addStretch(1)
-        btn_close = QPushButton("Fechar")
-        btn_close.clicked.connect(self.accept)
-        bottom_row.addWidget(btn_close)
-        layout.addLayout(bottom_row)
-
-
-class BookGlossaryDialog(QDialog):
-    """Interactive pre-translation decision panel for book glossary management."""
-
-    def __init__(
-        self,
-        book_path: str,
-        book_hash: str,
-        parent: Optional[QWidget] = None,
-        active_profile: Optional[ProviderProfile] = None,
-    ) -> None:
-        super().__init__(parent)
-        self.book_path = book_path
-        self.book_hash = book_hash
-        self.active_profile = active_profile
-        self.glossary: Glossary = load_book_glossary(book_hash)
-        self.analysis_result = None
-        self.setWindowTitle("Glossário Estruturado do Livro")
-        self.resize(880, 560)
-        self._init_ui()
-        self._load_table()
-
-    def _init_ui(self) -> None:
-        layout = QVBoxLayout(self)
-
-        top_row = QHBoxLayout()
-        base_name = os.path.basename(self.book_path)
-        self.lbl_info = QLabel(f"<b>Livro:</b> {base_name}")
-        self.lbl_info.setStyleSheet("color: #38bdf8;")
-        top_row.addWidget(self.lbl_info)
-        top_row.addStretch(1)
-
-        self.btn_analyze = QPushButton("1. Analisar Livro (Estatístico)")
-        self.btn_analyze.clicked.connect(self._run_analysis)
-        self.btn_ai_classify = QPushButton("2. Classificar com IA")
-        self.btn_ai_classify.clicked.connect(self._run_ai_classification)
-        self.btn_bulk = QPushButton("Aplicar em Massa...")
-        self.btn_bulk.clicked.connect(self._apply_bulk_strategy)
-
-        top_row.addWidget(self.btn_analyze)
-        top_row.addWidget(self.btn_ai_classify)
-        top_row.addWidget(self.btn_bulk)
-        layout.addLayout(top_row)
-
-        self.table = QTableWidget()
-        self.table.setColumnCount(7)
-        self.table.setHorizontalHeaderLabels([
-            "Termo Original (Source)",
-            "Freq.",
-            "Categoria",
-            "Estratégia",
-            "Tradução (Target)",
-            "Gênero",
-            "Nota",
-        ])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        layout.addWidget(self.table, 1)
-
-        btn_row_table = QHBoxLayout()
-        self.btn_add_term = QPushButton("+ Adicionar Termo")
-        self.btn_add_term.clicked.connect(self._add_term)
-        self.btn_remove_term = QPushButton("- Remover Selecionado")
-        self.btn_remove_term.clicked.connect(self._remove_term)
-        btn_row_table.addWidget(self.btn_add_term)
-        btn_row_table.addWidget(self.btn_remove_term)
-        btn_row_table.addStretch(1)
-        layout.addLayout(btn_row_table)
-
-        bottom_row = QHBoxLayout()
-        self.btn_export = QPushButton("Exportar p/ Série...")
-        self.btn_export.clicked.connect(self._export_series)
-        self.btn_import = QPushButton("Importar de Série...")
-        self.btn_import.clicked.connect(self._import_series)
-        bottom_row.addWidget(self.btn_export)
-        bottom_row.addWidget(self.btn_import)
-        bottom_row.addStretch(1)
-
-        self.btn_save = QPushButton("Salvar Glossário")
-        self.btn_save.setObjectName("btnPrimary")
-        self.btn_save.clicked.connect(self._save_and_close)
-        self.btn_cancel = QPushButton("Cancelar")
-        self.btn_cancel.clicked.connect(self.reject)
-        bottom_row.addWidget(self.btn_save)
-        bottom_row.addWidget(self.btn_cancel)
-        layout.addLayout(bottom_row)
-        install_no_wheel_filters(self)
-
-    def _load_table(self) -> None:
-        self.table.setRowCount(0)
-        for entry in self.glossary.entries:
-            self._add_row_for_entry(entry, freq=1)
-
-    def _add_row_for_entry(self, entry: GlossaryEntry, freq: int = 1) -> None:
-        row = self.table.rowCount()
-        self.table.insertRow(row)
-
-        item_src = QTableWidgetItem(entry.source)
-        item_freq = QTableWidgetItem(str(freq))
-        item_freq.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        combo_cat = QComboBox()
-        for cat in ["person", "place", "technique", "idiom", "term"]:
-            combo_cat.addItem(cat, cat)
-        if entry.category in ["person", "place", "technique", "idiom", "term"]:
-            combo_cat.setCurrentText(entry.category)
-
-        combo_strat = QComboBox()
-        combo_strat.addItem("keep (manter original)", "keep")
-        combo_strat.addItem("translate (traduzir)", "translate")
-        combo_strat.addItem("adapt (adaptar)", "adapt")
-        if entry.strategy in ("keep", "translate", "adapt"):
-            idx = 0 if entry.strategy == "keep" else (1 if entry.strategy == "translate" else 2)
-            combo_strat.setCurrentIndex(idx)
-
-        edit_tgt = QLineEdit(entry.target)
-
-        combo_gen = QComboBox()
-        combo_gen.addItem("—", "")
-        combo_gen.addItem("m (masc.)", "m")
-        combo_gen.addItem("f (fem.)", "f")
-        if entry.gender in ("m", "f"):
-            combo_gen.setCurrentIndex(1 if entry.gender == "m" else 2)
-
-        edit_note = QLineEdit(entry.note)
-
-        filt = getattr(self, "_no_wheel_filter", None)
-        if filt is not None:
-            for cb in (combo_cat, combo_strat, combo_gen):
-                cb.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-                cb.installEventFilter(filt)
-
-        self.table.setItem(row, 0, item_src)
-        self.table.setItem(row, 1, item_freq)
-        self.table.setCellWidget(row, 2, combo_cat)
-        self.table.setCellWidget(row, 3, combo_strat)
-        self.table.setCellWidget(row, 4, edit_tgt)
-        self.table.setCellWidget(row, 5, combo_gen)
-        self.table.setCellWidget(row, 6, edit_note)
-
-    def _run_analysis(self) -> None:
-        self.btn_analyze.setEnabled(False)
-        self.btn_analyze.setText("Analisando livro...")
-        QApplication.processEvents()
-        try:
-            res = analyze_book(self.book_path, top_limit=300)
-            self.analysis_result = res
-            existing_sources = {
-                self.table.item(r, 0).text().strip().lower()
-                for r in range(self.table.rowCount())
-                if self.table.item(r, 0)
-            }
-            added = 0
-            for term_occ in res.top_terms:
-                if term_occ.term.lower() not in existing_sources:
-                    strat = "keep" if term_occ.category_hint == "person" else "translate"
-                    tgt = term_occ.term if strat == "keep" else ""
-                    entry = GlossaryEntry(
-                        source=term_occ.term,
-                        target=tgt,
-                        strategy=strat,
-                        category=term_occ.category_hint,
-                    )
-                    self._add_row_for_entry(entry, freq=term_occ.frequency)
-                    existing_sources.add(term_occ.term.lower())
-                    added += 1
-            QMessageBox.information(
-                self, "Análise Concluída", f"Foram adicionados {added} termos/entidades detectados no livro!"
-            )
-        finally:
-            self.btn_analyze.setEnabled(True)
-            self.btn_analyze.setText("1. Analisar Livro (Estatístico)")
-
-    def _run_ai_classification(self) -> None:
-        if not self.analysis_result:
-            QMessageBox.warning(self, "Aviso", "Execute a análise estatística primeiro (Passo 1).")
-            return
-        profiles = load_profiles()
-        if not profiles and not self.active_profile:
-            QMessageBox.warning(self, "Aviso", "Nenhum perfil de IA configurado.")
-            return
-
-        active_prof = self.active_profile or next((p for p in profiles if not is_local_profile(p)), profiles[0])
-        self.btn_ai_classify.setEnabled(False)
-        self.btn_ai_classify.setText("Classificando com IA...")
-        QApplication.processEvents()
-        try:
-            classified = classify_terms_with_llm(self.analysis_result, active_prof, top_n=150)
-            if not classified:
-                QMessageBox.warning(self, "Aviso", "A IA não retornou classificações.")
-                return
-
-            class_map = {e.source.lower(): e for e in classified}
-            for r in range(self.table.rowCount()):
-                src_item = self.table.item(r, 0)
-                if not src_item:
-                    continue
-                src = src_item.text().strip().lower()
-                if src in class_map:
-                    match = class_map[src]
-                    cat_widget = self.table.cellWidget(r, 2)
-                    if isinstance(cat_widget, QComboBox) and match.category:
-                        cat_widget.setCurrentText(match.category)
-                    strat_widget = self.table.cellWidget(r, 3)
-                    if isinstance(strat_widget, QComboBox) and match.strategy:
-                        idx = 0 if match.strategy == "keep" else (1 if match.strategy == "translate" else 2)
-                        strat_widget.setCurrentIndex(idx)
-                    tgt_widget = self.table.cellWidget(r, 4)
-                    if isinstance(tgt_widget, QLineEdit) and match.target:
-                        tgt_widget.setText(match.target)
-                    gen_widget = self.table.cellWidget(r, 5)
-                    if isinstance(gen_widget, QComboBox) and match.gender:
-                        idx = 1 if match.gender == "m" else (2 if match.gender == "f" else 0)
-                        gen_widget.setCurrentIndex(idx)
-
-            QMessageBox.information(
-                self, "Sucesso", f"{len(classified)} termos foram classificados pela IA!"
-            )
-        except Exception as exc:
-            QMessageBox.critical(self, "Erro na Classificação", f"Falha ao chamar IA: {exc}")
-        finally:
-            self.btn_ai_classify.setEnabled(True)
-            self.btn_ai_classify.setText("2. Classificar com IA")
-
-    def _apply_bulk_strategy(self) -> None:
-        cat, ok = QInputDialog.getItem(
-            self,
-            "Aplicar Estratégia em Massa",
-            "Selecione a categoria alvo:",
-            ["person", "place", "technique", "idiom", "term"],
-            0,
-            False,
-        )
-        if not ok:
-            return
-        strat, ok = QInputDialog.getItem(
-            self,
-            "Aplicar Estratégia em Massa",
-            f"Definir estratégia para todos da categoria '{cat}':",
-            ["keep (manter original)", "translate (traduzir)", "adapt (adaptar)"],
-            0,
-            False,
-        )
-        if not ok:
-            return
-        target_idx = 0 if "keep" in strat else (1 if "translate" in strat else 2)
-        count = 0
-        for r in range(self.table.rowCount()):
-            cat_widget = self.table.cellWidget(r, 2)
-            strat_widget = self.table.cellWidget(r, 3)
-            if isinstance(cat_widget, QComboBox) and cat_widget.currentText() == cat:
-                if isinstance(strat_widget, QComboBox):
-                    strat_widget.setCurrentIndex(target_idx)
-                    count += 1
-        QMessageBox.information(self, "Aplicado", f"Estratégia aplicada a {count} termos da categoria '{cat}'.")
-
-    def _add_term(self) -> None:
-        entry = GlossaryEntry(source="Novo Termo", target="", strategy="translate")
-        self._add_row_for_entry(entry, freq=1)
-
-    def _remove_term(self) -> None:
-        selected_rows = sorted({idx.row() for idx in self.table.selectedIndexes()}, reverse=True)
-        for r in selected_rows:
-            self.table.removeRow(r)
-
-    def _collect_entries(self) -> list[GlossaryEntry]:
-        entries: list[GlossaryEntry] = []
-        for r in range(self.table.rowCount()):
-            src_item = self.table.item(r, 0)
-            if not src_item or not src_item.text().strip():
-                continue
-            src = src_item.text().strip()
-            cat_widget = self.table.cellWidget(r, 2)
-            cat = cat_widget.currentText() if isinstance(cat_widget, QComboBox) else ""
-            strat_widget = self.table.cellWidget(r, 3)
-            strat = strat_widget.currentData() if isinstance(strat_widget, QComboBox) else "translate"
-            tgt_widget = self.table.cellWidget(r, 4)
-            tgt = tgt_widget.text().strip() if isinstance(tgt_widget, QLineEdit) else ""
-            if not tgt and strat == "keep":
-                tgt = src
-            gen_widget = self.table.cellWidget(r, 5)
-            gen = gen_widget.currentData() if isinstance(gen_widget, QComboBox) else ""
-            note_widget = self.table.cellWidget(r, 6)
-            note = note_widget.text().strip() if isinstance(note_widget, QLineEdit) else ""
-            entries.append(GlossaryEntry(
-                source=src,
-                target=tgt,
-                strategy=strat,
-                category=cat,
-                gender=gen,
-                note=note,
-            ))
-        return entries
-
-    def _export_series(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Exportar Glossário de Série", "serie_glossario.json", "Arquivos JSON (*.json)"
-        )
-        if path:
-            entries = self._collect_entries()
-            g = Glossary(entries=entries, global_rules=self.glossary.global_rules)
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(g.to_json())
-            QMessageBox.information(self, "Exportado", f"Glossário exportado com sucesso para: {path}")
-
-    def _import_series(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Importar Glossário de Série", "", "Arquivos JSON (*.json)"
-        )
-        if path:
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    imported = Glossary.from_json(f.read())
-            except Exception as exc:
-                QMessageBox.critical(self, "Erro", f"Não foi possível ler o arquivo: {exc}")
-                return
-
-            reply = QMessageBox.question(
-                self,
-                "Mesclar Glossário",
-                "Deseja sobrescrever termos existentes se houver conflito? (Escolha 'Não' para manter os termos atuais)",
-            )
-            overwrite = reply == QMessageBox.StandardButton.Yes
-
-            current_entries = self._collect_entries()
-            cur_g = Glossary(entries=current_entries, global_rules=self.glossary.global_rules)
-            cur_g.merge(imported, overwrite=overwrite)
-            self.glossary = cur_g
-            self._load_table()
-            QMessageBox.information(self, "Mesclagem Concluída", f"Glossário mesclado com {len(self.glossary.entries)} termos totais.")
-
-    def _save_and_close(self) -> None:
-        entries = self._collect_entries()
-        self.glossary.entries = entries
-        save_book_glossary(self.book_hash, self.glossary)
-        self.accept()
-
-
 class DropZoneFrame(QFrame):
     file_dropped = Signal(str)
+    files_dropped = Signal(list)
     clicked = Signal()
 
     def __init__(self) -> None:
@@ -1571,13 +198,18 @@ class DropZoneFrame(QFrame):
         self.setProperty("dragActive", False)
         self.style().unpolish(self)
         self.style().polish(self)
+        valid_files: list[str] = []
         for url in event.mimeData().urls():
             if url.isLocalFile():
                 fpath = url.toLocalFile()
                 if os.path.splitext(fpath)[1].lower() in SUPPORTED_EXTENSIONS:
-                    self.file_dropped.emit(fpath)
-                    event.acceptProposedAction()
-                    return
+                    valid_files.append(fpath)
+        if valid_files:
+            event.acceptProposedAction()
+            if len(valid_files) == 1:
+                self.file_dropped.emit(valid_files[0])
+            else:
+                self.files_dropped.emit(valid_files)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -1608,6 +240,7 @@ class MainWindow(QMainWindow):
         self._qa_worker: Optional[QARetranslateWorker] = None
         self._partial_worker: Optional[PartialExportWorker] = None
         self._calibre_worker: Optional[CalibreAddWorker] = None
+        self._estimate_worker: Optional[EstimateWorker] = None
         self.trans_started_at: float = 0.0
         self._qa_problematic_segments: list[dict] = []
         self._qa_affected_chapters: list[int] = []
@@ -1615,6 +248,11 @@ class MainWindow(QMainWindow):
         self._active_glossary: Optional[Glossary] = None
         self._last_run_settings: Optional[dict[str, Any]] = None
         self._book_units: list[dict] = []
+        self._batch_queue: list[str] = []
+        self._batch_index: int = 0
+        self._batch_running: bool = False
+        self._batch_results: list[tuple[str, str]] = []
+        self._shared_queue_glossary: Optional[Glossary] = None
 
         # UI decoupling buffer (T3.5)
         self._log_queue: deque[str] = deque()
@@ -1639,6 +277,7 @@ class MainWindow(QMainWindow):
         self._build_ui()
         install_no_wheel_filters(self)
         self._load_saved_settings()
+        self._refresh_recent_books()
         self._on_engine_changed()
         self.refresh_status()
 
@@ -1680,7 +319,7 @@ class MainWindow(QMainWindow):
         title_line.setSpacing(8)
         title_lbl = QLabel("TradutorNativo")
         title_lbl.setObjectName("titleLabel")
-        version_badge = QLabel("v2.0")
+        version_badge = QLabel("v2.1")
         version_badge.setObjectName("versionBadge")
         title_line.addWidget(title_lbl)
         title_line.addWidget(version_badge)
@@ -1759,8 +398,52 @@ class MainWindow(QMainWindow):
         dz_layout.addWidget(self.lbl_selected_file)
 
         self.drop_zone.file_dropped.connect(self._set_input_file)
+        self.drop_zone.files_dropped.connect(self._on_multiple_files_dropped)
         self.drop_zone.clicked.connect(self._browse_input_file)
         file_layout.addWidget(self.drop_zone)
+
+        # Recent Books History + Batch Queue controls
+        recent_row = QHBoxLayout()
+        recent_row.addWidget(QLabel("Recentes:"))
+        self.recent_books_combo = QComboBox()
+        self.recent_books_combo.setMinimumWidth(260)
+        self.btn_load_recent = QPushButton("Carregar")
+        self.btn_load_recent.clicked.connect(lambda: self._load_selected_recent(open_reader=False))
+        self.btn_read_recent = QPushButton("Abrir no Leitor")
+        self.btn_read_recent.clicked.connect(lambda: self._load_selected_recent(open_reader=True))
+        self.btn_add_queue = QPushButton("+ Adicionar à Fila")
+        self.btn_add_queue.setToolTip("Adicionar vários livros (ex.: volumes de uma série) para traduzir em sequência")
+        self.btn_add_queue.clicked.connect(self._add_files_to_queue)
+        recent_row.addWidget(self.recent_books_combo, 1)
+        recent_row.addWidget(self.btn_load_recent)
+        recent_row.addWidget(self.btn_read_recent)
+        recent_row.addWidget(self.btn_add_queue)
+        file_layout.addLayout(recent_row)
+
+        self.queue_container = QWidget()
+        queue_layout = QVBoxLayout(self.queue_container)
+        queue_layout.setContentsMargins(0, 4, 0, 0)
+        queue_layout.setSpacing(6)
+        q_header = QHBoxLayout()
+        self.lbl_queue_title = QLabel("<b>Fila de Livros (0):</b>")
+        self.chk_share_queue_glossary = QCheckBox("Compartilhar glossário da série na fila")
+        self.chk_share_queue_glossary.setChecked(True)
+        self.btn_remove_queue = QPushButton("Remover")
+        self.btn_remove_queue.clicked.connect(self._remove_selected_from_queue)
+        self.btn_clear_queue = QPushButton("Limpar Fila")
+        self.btn_clear_queue.clicked.connect(self._clear_queue)
+        q_header.addWidget(self.lbl_queue_title)
+        q_header.addWidget(self.chk_share_queue_glossary)
+        q_header.addStretch(1)
+        q_header.addWidget(self.btn_remove_queue)
+        q_header.addWidget(self.btn_clear_queue)
+        queue_layout.addLayout(q_header)
+
+        self.queue_list = QListWidget()
+        self.queue_list.setMaximumHeight(110)
+        queue_layout.addWidget(self.queue_list)
+        self.queue_container.hide()
+        file_layout.addWidget(self.queue_container)
 
         self.file_warning_banner = QFrame()
         self.file_warning_banner.setObjectName("fileWarningBanner")
@@ -1956,8 +639,12 @@ class MainWindow(QMainWindow):
         self.btn_start.clicked.connect(self._start_translation)
         self.btn_preview = QPushButton("Testar 1 Parágrafo (Preview)")
         self.btn_preview.clicked.connect(self._start_preview)
+        self.btn_estimate = QPushButton("Estimar Tokens / Cache")
+        self.btn_estimate.setToolTip("Calcula blocos já em cache, blocos pendentes e estimativa de tokens/requisições")
+        self.btn_estimate.clicked.connect(self._start_estimate)
         btn_start_row.addWidget(self.btn_start)
         btn_start_row.addWidget(self.btn_preview)
+        btn_start_row.addWidget(self.btn_estimate)
         btn_start_row.addStretch(1)
         cfg_grid.addLayout(btn_start_row, 8, 0, 1, 4)
 
@@ -2027,10 +714,10 @@ class MainWindow(QMainWindow):
         self.btn_export_partial.hide()
         self.btn_export_partial.clicked.connect(self._export_partial_now)
 
-        self.btn_retranslate_qa = QPushButton("Retraduzir Problemáticos (QA)")
+        self.btn_retranslate_qa = QPushButton("Inspecionar / Retraduzir QA")
         self.btn_retranslate_qa.setObjectName("btnWarning")
         self.btn_retranslate_qa.hide()
-        self.btn_retranslate_qa.clicked.connect(self._retranslate_qa)
+        self.btn_retranslate_qa.clicked.connect(self._open_qa_dialog)
 
         prog_btns.addWidget(self.btn_cancel)
         prog_btns.addWidget(self.btn_export_partial)
@@ -2251,8 +938,8 @@ class MainWindow(QMainWindow):
             html_parts = []
             for s in segments:
                 tr = cached_translations.get(s["cache_key"])
-                text = tr if tr else f"<span style='color: #64748b;'>{s['source_text']}</span>"
-                html_parts.append(f"<p style='margin-bottom: 16px; font-size: 15px;'>{text}</p>")
+                text_html = format_reader_html(tr if tr else s["source_text"], is_untranslated=not bool(tr))
+                html_parts.append(f"<p style='margin-bottom: 16px; font-size: 15px;'>{text_html}</p>")
             self.reader_browser.setHtml("".join(html_parts))
         else:
             self._loading_reader = True
@@ -2836,22 +1523,220 @@ class MainWindow(QMainWindow):
         self.preview_worker.preview_error.connect(_on_error)
         self.preview_worker.start()
 
-    def _start_translation(self) -> None:
+    def _refresh_recent_books(self) -> None:
+        if not hasattr(self, "recent_books_combo"):
+            return
+        self.recent_books_combo.clear()
+        try:
+            jobs = self.job_store.list_recent_jobs(limit=15)
+        except Exception:
+            jobs = []
+        if not jobs:
+            self.recent_books_combo.addItem("(Nenhum livro traduzido recentemente)", "")
+            return
+        seen_paths: set[str] = set()
+        for job in jobs:
+            in_path = job.get("input_path") or ""
+            if not in_path or in_path in seen_paths:
+                continue
+            seen_paths.add(in_path)
+            bname = os.path.basename(in_path)
+            done_c = int(job.get("done_chapters") or 0)
+            tot_c = int(job.get("total_chapters") or 0)
+            st = job.get("status") or ""
+            exists_mark = "" if os.path.exists(in_path) else " [movido]"
+            self.recent_books_combo.addItem(f"{bname} ({done_c}/{tot_c} caps • {st}){exists_mark}", in_path)
+
+    def _load_selected_recent(self, open_reader: bool = False) -> None:
+        path = self.recent_books_combo.currentData()
+        if not path:
+            return
+        if not os.path.exists(path):
+            QMessageBox.warning(self, "Arquivo não encontrado", f"O arquivo não está mais em:\n{path}")
+            return
+        self._set_input_file(path)
+        if open_reader and hasattr(self, "tabs"):
+            self.tabs.setCurrentIndex(1)
+            self._refresh_reader()
+
+    def _on_multiple_files_dropped(self, files: list) -> None:
+        added = 0
+        for fpath in files:
+            abs_p = os.path.abspath(fpath)
+            if os.path.exists(abs_p) and abs_p not in self._batch_queue:
+                self._batch_queue.append(abs_p)
+                added += 1
+        if self._batch_queue:
+            self._set_input_file(self._batch_queue[0])
+            self._refresh_queue_ui()
+            if added:
+                self._on_log_queued(f"[Fila] {added} livro(s) adicionado(s) à fila ({len(self._batch_queue)} no total).")
+
+    def _add_files_to_queue(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Adicionar livros à fila de tradução",
+            "",
+            "Livros (*.epub *.pdf *.mobi *.azw3);;Todos os arquivos (*.*)",
+        )
+        if not files:
+            return
+        if self.selected_input_path and os.path.abspath(self.selected_input_path) not in self._batch_queue:
+            self._batch_queue.append(os.path.abspath(self.selected_input_path))
+        self._on_multiple_files_dropped(files)
+
+    def _remove_selected_from_queue(self) -> None:
+        row = self.queue_list.currentRow()
+        if 0 <= row < len(self._batch_queue):
+            del self._batch_queue[row]
+            self._refresh_queue_ui()
+
+    def _clear_queue(self) -> None:
+        self._batch_queue.clear()
+        self._batch_running = False
+        self._batch_index = 0
+        self._shared_queue_glossary = None
+        self._refresh_queue_ui()
+
+    def _refresh_queue_ui(self, statuses: Optional[dict[int, str]] = None) -> None:
+        self.queue_list.clear()
+        for idx, fpath in enumerate(self._batch_queue):
+            st = (statuses or {}).get(idx, "⏳ Na fila")
+            self.queue_list.addItem(f"{idx + 1}. {st} — {os.path.basename(fpath)}")
+        self.lbl_queue_title.setText(f"<b>Fila de Livros ({len(self._batch_queue)}):</b>")
+        if len(self._batch_queue) > 1:
+            self.queue_container.show()
+        else:
+            self.queue_container.hide()
+
+    def _set_queue_item_status(self, idx: int, status_label: str) -> None:
+        if 0 <= idx < self.queue_list.count() and 0 <= idx < len(self._batch_queue):
+            self.queue_list.item(idx).setText(
+                f"{idx + 1}. {status_label} — {os.path.basename(self._batch_queue[idx])}"
+            )
+
+    def _start_estimate(self) -> None:
+        if not self.selected_input_path or not os.path.exists(self.selected_input_path):
+            QMessageBox.warning(
+                self, "Arquivo necessário", "Selecione ou arraste um arquivo (.epub, .pdf, .mobi ou .azw3) primeiro."
+            )
+            return
+        if self._estimate_worker and self._estimate_worker.isRunning():
+            return
+
+        engine = self.engine_combo.currentData()
+        provider_profile = self._effective_provider_profile(engine)
+        model_name = self.model_combo.currentText().strip()
+        ol_url = self._get_local_url("ollama_local", OllamaTranslator.DEFAULT_URL)
+        lm_url = self._get_local_url("lmstudio_local", LMStudioTranslator.DEFAULT_URL)
+
+        try:
+            book_hash = self._get_selected_file_hash()
+            active_glossary = load_book_glossary(book_hash)
+            quick_notes = self.glossary_edit.toPlainText().strip()
+            if quick_notes:
+                active_glossary.merge(Glossary.from_text(quick_notes), overwrite=True)
+
+            translator = build_translator(
+                engine=engine,
+                source_lang=self.source_combo.currentData(),
+                target_lang=self.target_combo.currentData(),
+                ollama_url=ol_url,
+                ollama_model=model_name or "qwen2.5:7b",
+                lmstudio_url=lm_url,
+                lmstudio_model=model_name or "local-model",
+                glossary=active_glossary,
+                cache=self.cache,
+                provider_profile=provider_profile,
+                editorial_ptbr=self.editorial_chk.isChecked(),
+                use_context=self.context_chk.isChecked(),
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Erro de Configuração", str(exc))
+            return
+
+        self.btn_estimate.setEnabled(False)
+        self.btn_estimate.setText("Estimando...")
+        self._estimate_worker = EstimateWorker(
+            input_path=self.selected_input_path,
+            translator=translator,
+            chapter_range=self._selected_chapter_range(),
+            skip_non_narrative=self.chk_skip_non_narrative.isChecked(),
+        )
+
+        def _on_ready(stats: dict) -> None:
+            self.btn_estimate.setEnabled(True)
+            self.btn_estimate.setText("Estimar Tokens / Cache")
+            msg = (
+                f"Unidades incluídas: {stats['included_units']} / {stats['total_units']}\n"
+                f"Total de blocos: {stats['total_segments']:,}\n"
+                f"Já no cache (grátis/instantâneo): {stats['cached_segments']:,}\n"
+                f"Blocos a traduzir: {stats['uncached_segments']:,} ({stats['uncached_unique']:,} únicos)\n"
+                f"Caracteres pendentes: {stats['uncached_chars']:,}\n\n"
+                f"Estimativa de tokens de entrada: ~{stats['est_input_tokens']:,}\n"
+                f"Estimativa de tokens de saída: ~{stats['est_output_tokens']:,}\n"
+                f"Requisições estimadas à API: ~{stats['est_requests']:,}"
+            )
+            self._on_log_queued(
+                f"[Estimativa] {stats['uncached_unique']:,} blocos pendentes ({stats['cached_segments']:,} em cache), "
+                f"~{stats['est_input_tokens'] + stats['est_output_tokens']:,} tokens totais, ~{stats['est_requests']:,} reqs."
+            )
+            QMessageBox.information(self, "Estimativa de Carga & Tokens", msg)
+
+        def _on_err(err: str) -> None:
+            self.btn_estimate.setEnabled(True)
+            self.btn_estimate.setText("Estimar Tokens / Cache")
+            QMessageBox.critical(self, "Erro na Estimativa", f"Não foi possível estimar carga:\n\n{err}")
+
+        self._estimate_worker.estimate_ready.connect(_on_ready)
+        self._estimate_worker.estimate_error.connect(_on_err)
+        self._estimate_worker.start()
+
+    def _start_next_queued_book(self) -> None:
+        self._batch_index += 1
+        if self._batch_index >= len(self._batch_queue):
+            self._batch_running = False
+            ok_cnt = sum(1 for _p, st in self._batch_results if st == "ok")
+            err_cnt = sum(1 for _p, st in self._batch_results if st != "ok")
+            self._on_log_queued(
+                f"[Fila] Concluída! {ok_cnt} livro(s) traduzido(s) com sucesso, {err_cnt} com falha."
+            )
+            QMessageBox.information(
+                self,
+                "Fila Concluída",
+                f"Tradução em lote concluída!\n\nSucesso: {ok_cnt}\nFalhas: {err_cnt}",
+            )
+            return
+        next_path = self._batch_queue[self._batch_index]
+        self._set_input_file(next_path)
+        self._start_translation(from_queue=True)
+
+    def _start_translation(self, _checked: bool = False, *, from_queue: bool = False) -> None:
+        if not from_queue and len(self._batch_queue) > 1:
+            self._batch_running = True
+            self._batch_index = 0
+            self._batch_results = []
+            self._shared_queue_glossary = None
+            self._refresh_queue_ui()
+            self._set_input_file(self._batch_queue[0])
+
         if not self.selected_input_path or not os.path.exists(self.selected_input_path):
             QMessageBox.warning(
                 self, "Arquivo necessário", "Selecione ou arraste um arquivo (.epub, .pdf, .mobi ou .azw3) primeiro."
             )
             return
 
-        warn_translated, warn_reason = is_likely_already_translated(self.selected_input_path)
-        if warn_translated:
-            reply = QMessageBox.question(
-                self,
-                "Arquivo já traduzido?",
-                f"{warn_reason}\n\nDeseja realmente traduzir este arquivo mesmo assim?",
-            )
-            if reply != QMessageBox.StandardButton.Yes:
-                return
+        if not from_queue:
+            warn_translated, warn_reason = is_likely_already_translated(self.selected_input_path)
+            if warn_translated:
+                reply = QMessageBox.question(
+                    self,
+                    "Arquivo já traduzido?",
+                    f"{warn_reason}\n\nDeseja realmente traduzir este arquivo mesmo assim?",
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    self._batch_running = False
+                    return
 
         try:
             engine = self.engine_combo.currentData()
@@ -2918,11 +1803,22 @@ class MainWindow(QMainWindow):
 
             book_hash = self._get_selected_file_hash()
             active_glossary = load_book_glossary(book_hash)
+            if self._batch_running and self.chk_share_queue_glossary.isChecked() and self._shared_queue_glossary:
+                active_glossary.merge(self._shared_queue_glossary, overwrite=False)
             quick_notes = self.glossary_edit.toPlainText().strip()
             if quick_notes:
                 quick_gloss = Glossary.from_text(quick_notes)
                 active_glossary.merge(quick_gloss, overwrite=True)
             self._active_glossary = active_glossary
+            if self._batch_running and self.chk_share_queue_glossary.isChecked():
+                if self._shared_queue_glossary is None:
+                    self._shared_queue_glossary = Glossary(
+                        entries=list(active_glossary.entries),
+                        global_rules=list(active_glossary.global_rules),
+                    )
+                else:
+                    self._shared_queue_glossary.merge(active_glossary, overwrite=False)
+                self._set_queue_item_status(self._batch_index, "🔄 Traduzindo")
 
             settings = {
                 "engine": engine,
@@ -3027,6 +1923,28 @@ class MainWindow(QMainWindow):
             self.btn_send_calibre.hide()
         self.btn_save_as.show()
         self.refresh_status()
+        self._refresh_recent_books()
+
+        if self._batch_running:
+            self._batch_results.append((self.selected_input_path or output_path, "ok"))
+            self._set_queue_item_status(self._batch_index, "✅ Concluído")
+            if self.chk_share_queue_glossary.isChecked() and self._active_glossary:
+                if self._shared_queue_glossary is None:
+                    self._shared_queue_glossary = Glossary(
+                        entries=list(self._active_glossary.entries),
+                        global_rules=list(self._active_glossary.global_rules),
+                    )
+                else:
+                    self._shared_queue_glossary.merge(self._active_glossary, overwrite=False)
+            if self._batch_index + 1 < len(self._batch_queue):
+                self._start_next_queued_book()
+                return
+            self._batch_running = False
+            ok_cnt = sum(1 for _p, st in self._batch_results if st == "ok")
+            err_cnt = sum(1 for _p, st in self._batch_results if st != "ok")
+            self._on_log_queued(
+                f"[Fila] Todos os livros concluídos! Sucesso: {ok_cnt}, Falhas: {err_cnt}."
+            )
 
         # QA check over actually translated ("done") chapters only
         try:
@@ -3041,6 +1959,9 @@ class MainWindow(QMainWindow):
                     seg_tuples = [(s["cache_key"], s["source_text"], cached.get(s["cache_key"]) or "") for s in segments]
                     qa_res = run_qa_batch(seg_tuples, glossary=getattr(self, "_active_glossary", None))
                     if qa_res["total_problematic"] > 0:
+                        chapter_by_key = {s["cache_key"]: s["chapter"] for s in segments}
+                        for p in qa_res["problematic"]:
+                            p["chapter"] = chapter_by_key.get(p["cache_key"])
                         self._qa_problematic_segments = qa_res["problematic"]
                         problematic_keys = {p["cache_key"] for p in qa_res["problematic"]}
                         self._qa_affected_chapters = sorted({
@@ -3052,7 +1973,7 @@ class MainWindow(QMainWindow):
                         self.logs_edit.appendPlainText(
                             f"[QA] Detectados {qa_res['total_problematic']} segmentos problemáticos em {len(self._qa_affected_chapters)} capítulos ({issues_summary})."
                         )
-                        self.btn_retranslate_qa.setText(f"Retraduzir Problemáticos ({qa_res['total_problematic']})")
+                        self.btn_retranslate_qa.setText(f"Inspecionar / Retraduzir QA ({qa_res['total_problematic']})")
                         self.btn_retranslate_qa.show()
                     else:
                         self._qa_problematic_segments = []
@@ -3064,8 +1985,38 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.logs_edit.appendPlainText(f"[QA] Aviso: não foi possível executar QA automático: {exc}")
 
-    def _retranslate_qa(self) -> None:
+    def _open_qa_dialog(self) -> None:
         if not self._qa_problematic_segments:
+            return
+        chapter_labels: dict[int, str] = {}
+        if getattr(self, "_qa_current_job_id", None):
+            try:
+                for ch in self.job_store.get_chapters(self._qa_current_job_id):
+                    chapter_labels[int(ch["chapter"])] = ch.get("title") or f"Cap. {ch['chapter'] + 1}"
+            except Exception:
+                pass
+        dlg = QAInspectionDialog(
+            problematic_segments=self._qa_problematic_segments,
+            chapter_labels=chapter_labels,
+            cache=self.cache,
+            parent=self,
+        )
+        accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        if accepted and dlg.selected_segments:
+            self._retranslate_qa(selected_segments=dlg.selected_segments)
+        elif dlg.manual_edits_count > 0:
+            self._on_log_queued(
+                f"[QA] {dlg.manual_edits_count} edição(ões) manual(is) salva(s) no cache. Reconstruindo livro..."
+            )
+            self._retranslate_qa(selected_segments=[])
+
+    def _retranslate_qa(self, selected_segments: Optional[list[dict[str, Any]]] = None) -> None:
+        target_segments = (
+            list(selected_segments)
+            if selected_segments is not None
+            else list(self._qa_problematic_segments)
+        )
+        if selected_segments is None and not target_segments:
             return
         if not self.selected_input_path or not os.path.exists(self.selected_input_path):
             QMessageBox.warning(self, "Arquivo necessário", "Selecione o arquivo original do livro primeiro.")
@@ -3101,13 +2052,17 @@ class MainWindow(QMainWindow):
             out_ext = ext if ext not in (".mobi", ".azw3") else f".{mobi_fmt}"
             out_path = resolve_clean_output_path(out_dir, stem, out_ext, chapter_range=settings.get("chapter_range"))
 
-        count_probs = len(self._qa_problematic_segments)
+        count_probs = len(target_segments)
         self.btn_retranslate_qa.hide()
         self.btn_start.setEnabled(False)
         self.btn_cancel.setEnabled(True)
         self.btn_export_partial.hide()
         self.progress_bar.setValue(0)
-        self.lbl_step.setText(f"QA Cirúrgico: preparando {count_probs} trecho(s)...")
+        self.lbl_step.setText(
+            f"QA Cirúrgico: preparando {count_probs} trecho(s)..."
+            if count_probs > 0
+            else "QA: reconstruindo arquivo com edições manuais..."
+        )
         self.lbl_metrics.setText("")
         self.trans_started_at = time.monotonic()
 
@@ -3116,7 +2071,7 @@ class MainWindow(QMainWindow):
             output_path=out_path,
             settings=settings,
             cache=self.cache,
-            problematic_segments=list(self._qa_problematic_segments),
+            problematic_segments=target_segments,
         )
         self._qa_worker.progress_changed.connect(self._on_progress_queued)
         self._qa_worker.log_added.connect(self._on_log_queued)
@@ -3126,17 +2081,25 @@ class MainWindow(QMainWindow):
         self._qa_worker.start()
 
     def _on_translation_cancelled(self) -> None:
+        self._batch_running = False
         self.btn_start.setEnabled(True)
         self.btn_cancel.setEnabled(False)
         self.btn_export_partial.hide()
         self.lbl_step.setText("Pausado/Cancelado — progresso salvo no cache.")
         self.refresh_status()
+        self._refresh_recent_books()
 
     def _on_translation_failed(self, err: str) -> None:
         self.btn_start.setEnabled(True)
         self.btn_cancel.setEnabled(False)
         self.btn_export_partial.hide()
         self.lbl_step.setText(f"Erro: {err}")
+        if self._batch_running:
+            self._batch_results.append((self.selected_input_path or "", f"error: {err}"))
+            self._set_queue_item_status(self._batch_index, "❌ Falhou")
+            self._on_log_queued(f"[Fila] Erro no livro {self._batch_index + 1}: {err}. Avançando para o próximo...")
+            self._start_next_queued_book()
+            return
         QMessageBox.critical(self, "Erro na tradução", err)
         self.refresh_status()
 
@@ -3193,6 +2156,14 @@ class MainWindow(QMainWindow):
             if worker and worker.isRunning():
                 worker.request_cancel()
                 worker.wait(5000)
+        try:
+            self.job_store.close()
+        except Exception:
+            pass
+        try:
+            self.cache.close()
+        except Exception:
+            pass
         super().closeEvent(event)
 
 

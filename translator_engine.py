@@ -3,26 +3,48 @@
 from __future__ import annotations
 
 import concurrent.futures
-import hashlib
 import json
 import os
 import re
-import sqlite3
 import sys
 import threading
 import time
-from typing import Callable, Generator, Optional
+from typing import Any, Callable, Generator, Optional
 
 import requests
 from requests.adapters import HTTPAdapter
 
-from app_paths import get_cache_path, get_log_path
+from engine.cache import (
+    DEFAULT_CACHE_PATH,
+    DEFAULT_LOG_PATH,
+    MAX_LOG_BYTES,
+    TranslationCache,
+    TranslationCancelled,
+    _LOG_LISTENERS,
+    _LOG_LOCK,
+    _log_event,
+    _should_cache,
+    register_log_listener,
+    unregister_log_listener,
+)
+from engine.prompts import (
+    _COMPACT_ANY_MARKER_RE,
+    _COMPACT_LINE_MARKER_RE,
+    _GLUED_COMMA_RE,
+    _GLUED_SENTENCE_RE,
+    _compose_system_prompt,
+    _finalize_compact_group,
+    _find_compact_markers,
+    _format_context_block,
+    _is_thinking_model,
+    _parse_compact_response,
+    _split_outer_whitespace,
+    _strip_code_fences,
+    fix_glued_punctuation,
+    normalize_quotes_like_source,
+)
 from glossary import Glossary, GlossaryEntry
 
-DEFAULT_CACHE_PATH = get_cache_path()
-DEFAULT_LOG_PATH = get_log_path()
-_LOG_LOCK = threading.Lock()
-_LOG_LISTENERS: list[Callable[[str], None]] = []
 _ORIGINAL_REQUESTS_POST = requests.post
 _REASONING_LOCK = threading.Lock()
 _UNSUPPORTED_REASONING_MODELS: set[tuple[str, str]] = set()
@@ -84,287 +106,6 @@ def _sleep_with_cancel(seconds: float, cancel_check: Optional[Callable[[], bool]
         if rem <= 0:
             break
         time.sleep(min(0.25, rem))
-
-
-def register_log_listener(cb: Callable[[str], None]) -> None:
-    with _LOG_LOCK:
-        if cb not in _LOG_LISTENERS:
-            _LOG_LISTENERS.append(cb)
-
-
-def unregister_log_listener(cb: Callable[[str], None]) -> None:
-    with _LOG_LOCK:
-        if cb in _LOG_LISTENERS:
-            _LOG_LISTENERS.remove(cb)
-
-
-def _log_event(message: str) -> None:
-    """Append a timestamped diagnostic message to translator.log and notify listeners."""
-    ts = time.strftime("%Y-%m-%d %H:%M:%S")
-    try:
-        with _LOG_LOCK:
-            with open(DEFAULT_LOG_PATH, "a", encoding="utf-8") as f:
-                f.write(f"[{ts}] {message}\n")
-            listeners = list(_LOG_LISTENERS)
-    except Exception:
-        listeners = []
-
-    for listener in listeners:
-        try:
-            listener(message)
-        except Exception:
-            pass
-
-
-def _should_cache(core: str, translated_core: str) -> bool:
-    """Avoid caching untranslated fallback strings after network errors/429s."""
-    src = (core or "").strip()
-    dst = (translated_core or "").strip()
-    if not dst:
-        return False
-    if dst != src:
-        return True
-    # Short proper nouns, titles, and sound effects are legitimately identical across languages.
-    return len(src) <= 15 or (len(src) <= 30 and len(src.split()) <= 3)
-
-
-class TranslationCancelled(Exception):
-    """Raised when a translation job is cancelled by the user."""
-
-
-class TranslationCache:
-    """Thread-safe SQLite cache for translated segments."""
-
-    def __init__(self, db_path: str = DEFAULT_CACHE_PATH) -> None:
-        self.db_path = db_path
-        self._lock = threading.Lock()
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute("PRAGMA synchronous=NORMAL")
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS translations (
-                    cache_key TEXT PRIMARY KEY,
-                    source_text TEXT NOT NULL,
-                    translated_text TEXT NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-                """
-            )
-            cur = self._conn.execute("PRAGMA table_info(translations)")
-            cols = [r[1] for r in cur.fetchall()]
-            if "manual" not in cols:
-                self._conn.execute("ALTER TABLE translations ADD COLUMN manual INTEGER DEFAULT 0")
-            self._conn.commit()
-
-    @staticmethod
-    def make_key(
-        engine: str,
-        model: str,
-        source_lang: str,
-        target_lang: str,
-        glossary: str,
-        text: str,
-    ) -> str:
-        payload = f"{engine}|{model}|{source_lang}|{target_lang}|{glossary.strip()}|{text}"
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-    def get(self, cache_key: str) -> Optional[str]:
-        with self._lock:
-            cur = self._conn.execute(
-                "SELECT translated_text FROM translations WHERE cache_key = ?",
-                (cache_key,),
-            )
-            row = cur.fetchone()
-            return row[0] if row else None
-
-    def get_many(self, cache_keys: list[str]) -> dict[str, str]:
-        if not cache_keys:
-            return {}
-        unique_keys = list(dict.fromkeys(cache_keys))
-        found: dict[str, str] = {}
-        with self._lock:
-            for i in range(0, len(unique_keys), 900):
-                chunk = unique_keys[i : i + 900]
-                placeholders = ",".join("?" for _ in chunk)
-                cur = self._conn.execute(
-                    f"SELECT cache_key, translated_text FROM translations WHERE cache_key IN ({placeholders})",
-                    chunk,
-                )
-                for k, v in cur.fetchall():
-                    found[k] = v
-        return found
-
-    def set(self, cache_key: str, source_text: str, translated_text: str, manual: int = 0) -> None:
-        with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO translations (cache_key, source_text, translated_text, manual)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(cache_key) DO UPDATE SET
-                    translated_text = excluded.translated_text,
-                    manual = excluded.manual
-                WHERE translations.manual = 0 OR excluded.manual = 1
-                """,
-                (cache_key, source_text, translated_text, manual),
-            )
-            self._conn.commit()
-
-    def set_many(self, rows: list[tuple[str, str, str]]) -> None:
-        if not rows:
-            return
-        with self._lock:
-            self._conn.executemany(
-                """
-                INSERT INTO translations (cache_key, source_text, translated_text, manual)
-                VALUES (?, ?, ?, 0)
-                ON CONFLICT(cache_key) DO UPDATE SET
-                    translated_text = excluded.translated_text
-                WHERE translations.manual = 0
-                """,
-                rows,
-            )
-            self._conn.commit()
-
-    def delete(self, cache_key: str) -> None:
-        with self._lock:
-            self._conn.execute("DELETE FROM translations WHERE cache_key = ?", (cache_key,))
-            self._conn.commit()
-
-    def delete_many(self, cache_keys: list[str], preserve_manual: bool = True) -> None:
-        if not cache_keys:
-            return
-        sql_suffix = " AND manual = 0" if preserve_manual else ""
-        with self._lock:
-            for i in range(0, len(cache_keys), 900):
-                chunk = cache_keys[i : i + 900]
-                placeholders = ",".join("?" for _ in chunk)
-                self._conn.execute(
-                    f"DELETE FROM translations WHERE cache_key IN ({placeholders}){sql_suffix}",
-                    chunk,
-                )
-            self._conn.commit()
-
-    def count(self) -> int:
-        with self._lock:
-            cur = self._conn.execute("SELECT COUNT(*) FROM translations")
-            row = cur.fetchone()
-            return int(row[0]) if row else 0
-
-    def clear(self) -> None:
-        with self._lock:
-            self._conn.execute("DELETE FROM translations")
-            self._conn.commit()
-
-
-def _split_outer_whitespace(text: str) -> tuple[str, str, str]:
-    match = re.match(r"^(\s*)([\s\S]*?)(\s*)$", text)
-    if not match:
-        return "", text, ""
-    return match.group(1), match.group(2), match.group(3)
-
-
-def _strip_code_fences(text: str) -> str:
-    cleaned = text.strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*\n?", "", cleaned)
-        cleaned = re.sub(r"\n?```\s*$", "", cleaned)
-    return cleaned.strip()
-
-
-_COMPACT_LINE_MARKER_RE = re.compile(r"(?:^|[\r\n])[ \t]*\[\[(\d+)\]\][ \t]*")
-_COMPACT_ANY_MARKER_RE = re.compile(r"\[\[(\d+)\]\][ \t]*")
-
-
-def _find_compact_markers(text: str) -> list[re.Match]:
-    """Locate [[N]] markers preferring line starts, falling back to inline occurrences."""
-    matches = list(_COMPACT_LINE_MARKER_RE.finditer(text))
-    if not matches:
-        matches = list(_COMPACT_ANY_MARKER_RE.finditer(text))
-    return matches
-
-
-def _parse_compact_response(raw: str, expected_count: int) -> dict[int, str]:
-    """Parse [[N]] formatted response allowing multiline segments and [[N]]\\nText headers."""
-    clean = _strip_code_fences(raw or "")
-    if not clean or expected_count <= 0:
-        return {}
-    matches = _find_compact_markers(clean)
-    parsed: dict[int, str] = {}
-    for mi, m in enumerate(matches):
-        idx = int(m.group(1))
-        end_pos = matches[mi + 1].start() if mi + 1 < len(matches) else len(clean)
-        val = clean[m.end() : end_pos].strip()
-        if 0 <= idx < expected_count and val and idx not in parsed:
-            parsed[idx] = val
-    return parsed
-
-
-def _finalize_compact_group(
-    engine_name: str,
-    group: list[str],
-    parsed: dict[int, str],
-    translate_compact_fn: Callable[[list[str]], list[str]],
-    translate_single_fn: Callable[[str], str],
-) -> list[str]:
-    """Return full ordered translations from compact output, recovering only missing indices when possible."""
-    missing = [i for i in range(len(group)) if not parsed.get(i)]
-    if not missing:
-        return [parsed[i] for i in range(len(group))]
-
-    _log_event(
-        f"[{engine_name}] Marcadores compactos incompletos ({len(group) - len(missing)}/{len(group)}); "
-        f"recuperando {len(missing)} item(ns)..."
-    )
-    if len(group) == 1:
-        return [translate_single_fn(group[0])]
-
-    if len(parsed) >= max(2, len(group) // 2) and len(missing) < len(group):
-        if len(missing) == 1:
-            recovered = [translate_single_fn(group[missing[0]])]
-        else:
-            recovered = translate_compact_fn([group[i] for i in missing])
-        merged = dict(parsed)
-        for idx, val in zip(missing, recovered):
-            merged[idx] = val
-        return [merged[i] for i in range(len(group))]
-
-    mid = len(group) // 2
-    return translate_compact_fn(group[:mid]) + translate_compact_fn(group[mid:])
-
-
-# lowercase letter (or closing quote/bracket) + sentence punctuation glued to the next sentence.
-_GLUED_SENTENCE_RE = re.compile(r"(?<=[a-zà-öø-ÿ0-9\)\]”’])([.!?…]+[”’\"]?)(?=[A-ZÀ-ÖØ-Þ“‘¿¡])")
-_GLUED_COMMA_RE = re.compile(r"(?<=[a-zà-öø-ÿ])([,;])(?=[A-Za-zÀ-ÖØ-öø-ÿ])")
-
-
-def fix_glued_punctuation(text: str) -> str:
-    """Insert missing spaces after sentence punctuation (e.g. 'decisão.Os' -> 'decisão. Os')."""
-    if not text:
-        return text
-    text = _GLUED_SENTENCE_RE.sub(r"\1 ", text)
-    text = _GLUED_COMMA_RE.sub(r"\1 ", text)
-    return text
-
-
-def normalize_quotes_like_source(source: str, translated: str) -> str:
-    """If the source uses typographic quotes, convert straight quotes in the translation to match."""
-    if '"' not in translated:
-        return translated
-    if "“" in source or "”" in source:
-        opening, closing = "“", "”"
-    else:
-        return translated
-    out: list[str] = []
-    for i, ch in enumerate(translated):
-        if ch != '"':
-            out.append(ch)
-            continue
-        prev = translated[i - 1] if i > 0 else ""
-        is_open = prev == "" or prev.isspace() or prev in "([{—–-‘>"
-        out.append(opening if is_open else closing)
-    return "".join(out)
 
 
 class BaseTranslator:
@@ -517,6 +258,7 @@ class BaseTranslator:
         if uncached_cores:
             self._current_ordered_texts = texts
             self._current_results = results
+            self._results_lock = threading.Lock()
             self._current_core_to_first_idx = {
                 core: indices[0] for core, indices in uncached_core_to_indices.items()
             }
@@ -533,10 +275,12 @@ class BaseTranslator:
             def _on_batch_translated(src_batch: list[str], dst_batch: list[str]) -> None:
                 rows = []
                 skip_set = getattr(self, "_skip_cache_cores", set())
+                with self._results_lock:
+                    for core, translated_core in zip(src_batch, dst_batch):
+                        for idx in uncached_core_to_indices.get(core, ()):
+                            lead, trail = outer_ws[idx]
+                            results[idx] = f"{lead}{translated_core}{trail}"
                 for core, translated_core in zip(src_batch, dst_batch):
-                    for idx in uncached_core_to_indices.get(core, ()):
-                        lead, trail = outer_ws[idx]
-                        results[idx] = f"{lead}{translated_core}{trail}"
                     if core not in skip_set and _should_cache(core, translated_core):
                         rows.append((self._cache_key(core), core, translated_core))
                 if rows:
@@ -605,107 +349,6 @@ class CacheOnlyTranslator(BaseTranslator):
         if batch_progress_cb:
             batch_progress_cb(len(items), len(items))
         return list(items)
-
-
-def _is_thinking_model(model_name: str) -> bool:
-    low = (model_name or "").lower()
-    return any(tok in low for tok in ("qwen3", "deepseek-r1", "qwq", "thinking"))
-
-
-def _compose_system_prompt(
-    source_lang: str,
-    target_lang: str,
-    glossary_obj: Glossary,
-    raw_glossary: str,
-    single: bool = False,
-    batch_texts: Optional[list[str]] = None,
-    compact: bool = False,
-    batch_count: int = 0,
-) -> str:
-    src_desc = (
-        "the source language detected automatically"
-        if source_lang.lower() in ("auto", "detect", "automático")
-        else source_lang
-    )
-    glossary_block = ""
-    if batch_texts:
-        rel = glossary_obj.relevant_for_batch(batch_texts)
-        block = glossary_obj.to_prompt_block(rel)
-        if block:
-            glossary_block = f"\nGlossary / specific terminology rules (follow strictly):\n{block}\n"
-    elif not glossary_obj.is_empty():
-        block = glossary_obj.to_prompt_block()
-        if block:
-            glossary_block = f"\nGlossary / specific terminology rules (follow strictly):\n{block}\n"
-    elif raw_glossary.strip():
-        glossary_block = (
-            "\nGlossary / specific terminology rules (follow strictly):\n"
-            f"{raw_glossary.strip()}\n"
-        )
-
-    if single:
-        return (
-            f"You are an expert literary and technical book translator. "
-            f"Translate the user's text from {src_desc} into {target_lang}. "
-            f"Preserve tone, nuance, punctuation, and any inline XML/HTML placeholder tags "
-            f"such as <t0>, </t0>, <br0/>, <em>, <strong> in their exact corresponding positions. "
-            f"Do not explain, do not add notes, and do not wrap in markdown code blocks. "
-            f"Return ONLY the translated text."
-            f"{glossary_block}"
-        )
-
-    if compact:
-        max_id = max(0, batch_count - 1)
-        return (
-            f"You are an expert literary and technical book translator. "
-            f"Translate every numbered segment from {src_desc} into {target_lang}, maintaining natural flow, "
-            f"literary quality, tone, and formatting.\n"
-            f"Rules:\n"
-            f"1. Output strictly one line per segment using compact marker format: [[N]] translated text\n"
-            f"2. N runs from 0 to {max_id}. Keep exact ordering; do not skip, merge, or renumber markers.\n"
-            f"3. Keep any inline tags like <t0>, </t0>, <br0/>, <em>, <strong> inside each segment "
-            f"in their corresponding translated positions.\n"
-            f"4. Output ONLY the [[N]] lines. No markdown fences, no commentary.\n"
-            f"{glossary_block}"
-        )
-
-    return (
-        f"You are an expert literary and technical book translator. "
-        f"Translate every segment from {src_desc} into {target_lang}, maintaining natural flow, "
-        f"literary quality, tone, and formatting.\n"
-        f"Rules:\n"
-        f"1. Keep EVERY <seg id=\"N\">...</seg> wrapper intact with its exact numeric id.\n"
-        f"2. Keep any inline tags like <t0>, </t0>, <br0/>, <em>, <strong> inside each segment "
-        f"in their corresponding translated positions without renaming or deleting them.\n"
-        f"3. Output ONLY the translated <seg id=\"N\">...</seg> blocks. No markdown fences, no commentary.\n"
-        f"{glossary_block}"
-    )
-
-
-def _format_context_block(translator: BaseTranslator, first_item: str) -> str:
-    if not getattr(translator, "use_context", True) or not hasattr(translator, "_current_core_to_first_idx"):
-        return ""
-    first_idx = getattr(translator, "_current_core_to_first_idx", {}).get(first_item)
-    if first_idx is None or first_idx <= 0:
-        return ""
-    ordered = getattr(translator, "_current_ordered_texts", [])
-    results = getattr(translator, "_current_results", [])
-    start = max(0, first_idx - 2)
-    ctx_lines = []
-    for k in range(start, first_idx):
-        if k >= len(ordered):
-            continue
-        p_src = ordered[k].strip()
-        p_dst = results[k] if k < len(results) else None
-        p_dst_str = p_dst.strip() if p_dst else "(ainda não traduzido)"
-        ctx_lines.append(f"- Original: {p_src}\n  Tradução: {p_dst_str}")
-    if not ctx_lines:
-        return ""
-    return (
-        "[Contexto anterior imediato - NÃO traduzir, apenas referência de continuidade:]\n"
-        + "\n".join(ctx_lines)
-        + "\n\n[Segmentos a traduzir agora:]\n"
-    )
 
 
 class OllamaTranslator(BaseTranslator):
@@ -1111,7 +754,32 @@ class OpenAICompatibleTranslator(BaseTranslator):
         self._reasoning_key = (self.base_url.lower(), self.model.lower())
         with _REASONING_LOCK:
             self._reasoning_supported = self._reasoning_key not in _UNSUPPORTED_REASONING_MODELS
+        self._usage_lock = threading.Lock()
+        self.usage_stats: dict[str, int] = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "requests": 0,
+        }
         self._thread_local = threading.local()
+
+    def _record_usage(self, usage: Optional[dict]) -> None:
+        if not isinstance(usage, dict) or not usage:
+            return
+        pt = int(usage.get("prompt_tokens") or 0)
+        ct = int(usage.get("completion_tokens") or 0)
+        tt = int(usage.get("total_tokens") or (pt + ct))
+        if pt <= 0 and ct <= 0 and tt <= 0:
+            return
+        with self._usage_lock:
+            self.usage_stats["prompt_tokens"] += pt
+            self.usage_stats["completion_tokens"] += ct
+            self.usage_stats["total_tokens"] += tt
+            self.usage_stats["requests"] += 1
+
+    def get_usage_summary(self) -> dict[str, int]:
+        with self._usage_lock:
+            return dict(self.usage_stats)
 
     def _get_session(self) -> requests.Session:
         sess = getattr(self._thread_local, "session", None)
@@ -1342,6 +1010,7 @@ class OpenAICompatibleTranslator(BaseTranslator):
         elapsed = max(0.001, time.monotonic() - t0)
         data = resp.json()
         usage = data.get("usage") or {}
+        self._record_usage(usage)
         comp_tokens = usage.get("completion_tokens")
         if comp_tokens:
             self._last_preview_tps = float(comp_tokens) / elapsed
@@ -1442,6 +1111,7 @@ class OpenAICompatibleTranslator(BaseTranslator):
             elapsed = max(0.001, time.monotonic() - t0)
             data = resp.json()
             usage = data.get("usage") or {}
+            self._record_usage(usage)
             if usage.get("completion_tokens"):
                 self._last_preview_tps = float(usage["completion_tokens"]) / elapsed
             first_choice = (data.get("choices") or [{}])[0] or {}
@@ -1476,6 +1146,8 @@ class OpenAICompatibleTranslator(BaseTranslator):
                     try:
                         chunk_json = json.loads(data_str)
                         usage = chunk_json.get("usage") or {}
+                        if usage:
+                            self._record_usage(usage)
                         if usage.get("completion_tokens"):
                             elapsed = max(0.001, time.monotonic() - t0)
                             self._last_preview_tps = float(usage["completion_tokens"]) / elapsed
@@ -1757,6 +1429,57 @@ class GoogleBatchTranslator(BaseTranslator):
         "ru": "ru",
     }
 
+    _PTBR_M_TO_F = {
+        "o": "a", "os": "as",
+        "do": "da", "dos": "das",
+        "no": "na", "nos": "nas",
+        "ao": "à", "aos": "às",
+        "pelo": "pela", "pelos": "pelas",
+        "um": "uma", "uns": "umas",
+        "este": "esta", "esse": "essa", "aquele": "aquela",
+    }
+    _PTBR_F_TO_M = {
+        "a": "o", "as": "os",
+        "da": "do", "das": "dos",
+        "na": "no", "nas": "nos",
+        "à": "ao", "às": "aos",
+        "pela": "pelo", "pelas": "pelos",
+        "uma": "um", "umas": "uns",
+        "esta": "este", "essa": "esse", "aquela": "aquele",
+    }
+
+    @classmethod
+    def _apply_ptbr_gender_agreement(
+        cls,
+        text: str,
+        token_pattern: str,
+        target_term: str,
+        gender: str,
+    ) -> str:
+        """Adjust immediately preceding PT-BR determiner/article to match target term's gender."""
+        mapping = cls._PTBR_M_TO_F if gender == "f" else (cls._PTBR_F_TO_M if gender == "m" else None)
+        if not mapping:
+            return re.sub(token_pattern, target_term, text, flags=re.IGNORECASE)
+
+        words_alt = "|".join(sorted(mapping.keys(), key=len, reverse=True))
+        det_re = re.compile(
+            rf"(?<![A-Za-zÀ-ÖØ-öø-ÿ])({words_alt})(\s+){token_pattern}",
+            flags=re.IGNORECASE,
+        )
+
+        def _fix_det(match: re.Match) -> str:
+            det = match.group(1)
+            ws = match.group(2)
+            replacement = mapping.get(det.lower(), det)
+            if det.isupper():
+                replacement = replacement.upper()
+            elif det[0].isupper():
+                replacement = replacement[0].upper() + replacement[1:]
+            return f"{replacement}{ws}{target_term}"
+
+        text = det_re.sub(_fix_det, text)
+        return re.sub(token_pattern, target_term, text, flags=re.IGNORECASE)
+
     def _protect_keep_terms(self, text: str, keep_entries: list[GlossaryEntry]) -> tuple[str, dict[int, str]]:
         """Protect strategy='keep' terms with ⟦ZQX{idx}⟧ tokens.
 
@@ -1764,7 +1487,8 @@ class GoogleBatchTranslator(BaseTranslator):
         reliably survives Google Translate unaltered without being stripped or translated.
         """
         token_map: dict[int, str] = {}
-        for idx, entry in enumerate(keep_entries):
+        sorted_entries = sorted(keep_entries, key=lambda e: len(e.source), reverse=True)
+        for idx, entry in enumerate(sorted_entries):
             pattern = re.compile(r"\b" + re.escape(entry.source) + r"\b", re.IGNORECASE)
             if pattern.search(text):
                 token = f"⟦ZQX{idx}⟧"
@@ -1779,6 +1503,42 @@ class GoogleBatchTranslator(BaseTranslator):
             pattern = re.compile(r"⟦\s*ZQX\s*" + str(idx) + r"\s*⟧", re.IGNORECASE)
             if pattern.search(text):
                 text = pattern.sub(orig_term, text)
+            else:
+                all_ok = False
+        return text, all_ok
+
+    def _protect_translate_terms(
+        self,
+        text: str,
+        translate_entries: list[GlossaryEntry],
+    ) -> tuple[str, dict[int, GlossaryEntry]]:
+        """Protect strategy='translate'/'adapt' terms with ⟦ZQY{idx}⟧ so Google doesn't mistranslate them."""
+        token_map: dict[int, GlossaryEntry] = {}
+        sorted_entries = sorted(translate_entries, key=lambda e: len(e.source), reverse=True)
+        for idx, entry in enumerate(sorted_entries):
+            if not entry.source or not entry.target:
+                continue
+            pattern = re.compile(r"\b" + re.escape(entry.source) + r"\b", re.IGNORECASE)
+            if pattern.search(text):
+                token = f"⟦ZQY{idx}⟧"
+                text = pattern.sub(token, text)
+                token_map[idx] = entry
+        return text, token_map
+
+    def _restore_translate_tokens(
+        self,
+        text: str,
+        token_map: dict[int, GlossaryEntry],
+    ) -> tuple[str, bool]:
+        """Restore ⟦ZQY{idx}⟧ tokens to target terms, applying PT-BR gender agreement when configured."""
+        all_ok = True
+        for idx, entry in token_map.items():
+            tok_pat = r"⟦\s*ZQY\s*" + str(idx) + r"\s*⟧"
+            if re.search(tok_pat, text, flags=re.IGNORECASE):
+                if self.tgt_code == "pt" and entry.gender in ("m", "f"):
+                    text = self._apply_ptbr_gender_agreement(text, tok_pat, entry.target, entry.gender)
+                else:
+                    text = re.sub(tok_pat, entry.target, text, flags=re.IGNORECASE)
             else:
                 all_ok = False
         return text, all_ok
@@ -1960,17 +1720,21 @@ class GoogleBatchTranslator(BaseTranslator):
             else []
         )
 
-        # Apply token protection to keep entries
+        # Apply token protection to keep and translate/adapt entries
         protected_group: list[str] = []
-        token_maps: list[dict[int, str]] = []
+        keep_maps: list[dict[int, str]] = []
+        trans_maps: list[dict[int, GlossaryEntry]] = []
         for s in group:
+            p_text = s
+            k_map: dict[int, str] = {}
+            t_map: dict[int, GlossaryEntry] = {}
             if keep_entries:
-                p_text, t_map = self._protect_keep_terms(s, keep_entries)
-                protected_group.append(p_text)
-                token_maps.append(t_map)
-            else:
-                protected_group.append(s)
-                token_maps.append({})
+                p_text, k_map = self._protect_keep_terms(p_text, keep_entries)
+            if allow_protection and translate_entries:
+                p_text, t_map = self._protect_translate_terms(p_text, translate_entries)
+            protected_group.append(p_text)
+            keep_maps.append(k_map)
+            trans_maps.append(t_map)
 
         if len(group) == 1:
             raw_res = [self._request_google(protected_group[0])]
@@ -1991,24 +1755,31 @@ class GoogleBatchTranslator(BaseTranslator):
                         group[mid:], cancel_check=cancel_check, allow_protection=allow_protection
                     )
 
-        # Restore keep tokens and handle lost tokens fallback
+        # Restore keep & translate tokens and handle lost-token fallback
         final_group: list[str] = []
         for i, text in enumerate(raw_res):
-            t_map = token_maps[i]
+            k_map = keep_maps[i]
+            t_map = trans_maps[i]
             orig_text = group[i]
-            if t_map:
-                restored, all_ok = self._restore_keep_tokens(text, t_map)
-                if all_ok:
-                    seg_res = restored
-                else:
-                    _log_event("[google:glossary] Token de proteção perdido no segmento. Retraduzindo sem proteção...")
-                    seg_res = self._request_google(orig_text)
-            else:
-                seg_res = text
+            seg_res = text
+            lost_token = False
 
-            # For translate entries: substitute if English source remains literal
+            if k_map:
+                seg_res, keep_ok = self._restore_keep_tokens(seg_res, k_map)
+                if not keep_ok:
+                    lost_token = True
+            if t_map and not lost_token:
+                seg_res, trans_ok = self._restore_translate_tokens(seg_res, t_map)
+                if not trans_ok:
+                    lost_token = True
+
+            if lost_token:
+                _log_event("[google:glossary] Token de proteção perdido no segmento. Retraduzindo sem proteção...")
+                seg_res = self._request_google(orig_text)
+
+            # Secondary fallback for translate entries: substitute if English source remains literal
             for entry in translate_entries:
-                if re.search(r"\b" + re.escape(entry.source) + r"\b", seg_res, flags=re.IGNORECASE):
+                if entry.source and entry.target and re.search(r"\b" + re.escape(entry.source) + r"\b", seg_res, flags=re.IGNORECASE):
                     seg_res = re.sub(
                         r"\b" + re.escape(entry.source) + r"\b", entry.target, seg_res, flags=re.IGNORECASE
                     )
@@ -2098,6 +1869,7 @@ class HybridTranslator(BaseTranslator):
             editorial_ptbr=editorial_ptbr,
         )
         self.reviewer_profile = reviewer_profile
+        self.use_context = bool(use_context)
         raw_model = getattr(reviewer_profile, "model", "default")
         self.google = GoogleBatchTranslator(
             source_lang=source_lang,
@@ -2129,6 +1901,9 @@ class HybridTranslator(BaseTranslator):
     @property
     def model_id(self) -> str:
         return f"google+{self.reviewer_model}"
+
+    def get_usage_summary(self) -> dict[str, int]:
+        return self.reviewer.get_usage_summary()
 
     def _build_review_system_prompt(self, src_texts: list[str]) -> str:
         glossary_block = ""
@@ -2163,11 +1938,12 @@ class HybridTranslator(BaseTranslator):
         raise_on_fatal: bool = False,
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> tuple[list[str], set[int]]:
+        context_block = _format_context_block(self, group[0][0]) if group else ""
         prompt_lines = [
             f'<seg id="{i}"><src>{src}</src><draft>{draft}</draft></seg>'
             for i, (src, draft) in enumerate(group)
         ]
-        user_prompt = "\n".join(prompt_lines)
+        user_prompt = f"{context_block}" + "\n".join(prompt_lines)
         system_prompt = self._build_review_system_prompt([src for src, _ in group])
 
         parsed: dict[int, str] = {}

@@ -12,7 +12,7 @@ import pymupdf as fitz
 
 from chapter_runner import Unit, run_units
 from job_store import JobStore, compute_file_hash
-from translator_engine import BaseTranslator, TranslationCancelled
+from translator_engine import BaseTranslator, TranslationCancelled, _log_event
 
 
 def _has_alpha(text: str) -> bool:
@@ -235,6 +235,31 @@ def extract_pdf_preview_snippet(
     return best
 
 
+def collect_pdf_units_for_estimate(input_path: str) -> list[Unit]:
+    """Quickly collect PDF page units (text blocks only, no pixmap rendering) for workload estimation."""
+    if not os.path.exists(input_path):
+        return []
+    units: list[Unit] = []
+    doc = fitz.open(input_path)
+    try:
+        for page_idx in range(len(doc)):
+            text_dict = doc[page_idx].get_text("dict", flags=fitz.TEXTFLAGS_TEXT)
+            page_texts: list[str] = []
+            for blk in text_dict.get("blocks", []):
+                if blk.get("type", -1) != 0:
+                    continue
+                rect = fitz.Rect(blk["bbox"])
+                if rect.is_empty or rect.width < 2 or rect.height < 2:
+                    continue
+                text = _merge_lines(blk.get("lines", []))
+                if text and _has_alpha(text):
+                    page_texts.append(text)
+            units.append(Unit(index=page_idx, title=f"Página {page_idx + 1}", kind="page", texts=page_texts))
+    finally:
+        doc.close()
+    return units
+
+
 def translate_pdf(
     input_path: str,
     output_path: str,
@@ -323,6 +348,15 @@ def translate_pdf(
                     "all_rects": all_rects,
                 }
             )
+
+        if total_pages > 0 and sum(len(u.texts) for u in units) == 0:
+            warn_msg = (
+                "[pdf] Aviso: nenhum texto selecionável detectado neste PDF "
+                "(possivelmente PDF escaneado/somente imagens; requer OCR)."
+            )
+            _log_event(warn_msg)
+            if progress_callback:
+                progress_callback(0, 100, warn_msg)
 
         # Pass 2: translate pages in order via chapter_runner and track in job_store
         job_id = None
