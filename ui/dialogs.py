@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from book_analyzer import clean_glossary_entries
 from glossary import Glossary, GlossaryEntry, load_book_glossary, save_book_glossary
 from providers import (
     ProviderProfile,
@@ -411,8 +412,14 @@ class BookGlossaryDialog(QDialog):
         self.btn_add_term.clicked.connect(self._add_term)
         self.btn_remove_term = QPushButton("- Remover Selecionado")
         self.btn_remove_term.clicked.connect(self._remove_term)
+        self.btn_clean_noise = QPushButton("Limpar Ruído")
+        self.btn_clean_noise.setToolTip(
+            "Remove palavras genéricas, watermarks e termos soltos que conflitam com nomes compostos 'keep'"
+        )
+        self.btn_clean_noise.clicked.connect(self._clean_noise)
         btn_row_table.addWidget(self.btn_add_term)
         btn_row_table.addWidget(self.btn_remove_term)
+        btn_row_table.addWidget(self.btn_clean_noise)
         btn_row_table.addStretch(1)
         layout.addLayout(btn_row_table)
 
@@ -629,6 +636,18 @@ class BookGlossaryDialog(QDialog):
         selected_rows = sorted({idx.row() for idx in self.table.selectedIndexes()}, reverse=True)
         for r in selected_rows:
             self.table.removeRow(r)
+
+    def _clean_noise(self) -> None:
+        entries = self._collect_entries()
+        cleaned, removed, normalized = clean_glossary_entries(entries)
+        self.glossary.entries = cleaned
+        self._load_table()
+        QMessageBox.information(
+            self,
+            "Limpeza de Glossário",
+            f"Removidos {removed} termo(s) genérico(s)/conflitante(s) e normalizados {normalized} termo(s) idênticos para 'keep'.\n"
+            f"Restaram {len(cleaned)} termo(s) de alto sinal. Clique em 'Salvar Glossário' para aplicar.",
+        )
 
     def _collect_entries(self) -> list[GlossaryEntry]:
         entries: list[GlossaryEntry] = []

@@ -2600,6 +2600,65 @@ class BookTranslatorTests(unittest.TestCase):
             finally:
                 win.close()
 
+    def test_google_keep_term_not_clobbered_by_translate_subword_and_case_safe(self) -> None:
+        """Keep terms like 'Hidden Blade' are never overwritten by translate sub-words ('Hidden'/'Blade'), and lowercase common nouns stay intact."""
+        g = Glossary(entries=[
+            GlossaryEntry(source="Hidden Blade", target="Hidden Blade", strategy="keep"),
+            GlossaryEntry(source="Hidden", target="Oculto", strategy="translate"),
+            GlossaryEntry(source="Blade", target="Lâmina", strategy="translate"),
+            GlossaryEntry(source="Mirror", target="Espelho", strategy="translate"),
+            GlossaryEntry(source="Madame", target="Madame", strategy="translate"),
+        ])
+        gt = GoogleBatchTranslator(source_lang="en", target_lang="pt-BR", glossary=g, cache=self.cache)
+
+        def fake_google(payload: str) -> str:
+            return (
+                payload
+                .replace("met", "encontrou")
+                .replace("near the mirror.Later", "perto do espelho.Depois")
+            )
+
+        with patch.object(gt, "_request_google", side_effect=fake_google):
+            out = gt.translate_batch(["Hidden Blade met Madame near the mirror.Later she left."])
+
+        self.assertIn("Hidden Blade", out[0])
+        self.assertNotIn("Oculto Lâmina", out[0])
+        self.assertIn("perto do espelho. Depois", out[0])
+        # Verify cached entry also has glued punctuation fixed
+        cached_val = self.cache.get(gt.cache_key_for("Hidden Blade met Madame near the mirror.Later she left."))
+        self.assertIsNotNone(cached_val)
+        self.assertIn("espelho. Depois", cached_val)
+
+    def test_qa_ignores_homoglyph_pirate_watermarks(self) -> None:
+        """QA ignores pirate-site watermarks obfuscated with Cyrillic/IPA homoglyphs."""
+        for wm in (
+            "… ƒгeewёbnovel.com",
+            "… ƒгeeweɓn૦vel.com",
+            "… fɾeeweɓnѳveɭ.com",
+            "freewebnovel.cσ๓",
+        ):
+            self.assertEqual(check_segment(wm, wm), [], f"Should ignore homoglyph watermark: {wm!r}")
+
+    def test_clean_glossary_entries_removes_noise_and_keep_conflicts(self) -> None:
+        """clean_glossary_entries drops generic words and keep-subword conflicts while normalizing source==target to keep."""
+        from book_analyzer import clean_glossary_entries
+
+        entries = [
+            GlossaryEntry(source="Hidden Blade", target="Hidden Blade", strategy="keep"),
+            GlossaryEntry(source="Hidden", target="Oculto", strategy="translate"),
+            GlossaryEntry(source="Mirror", target="Espelho", strategy="translate"),
+            GlossaryEntry(source="Madam", target="Madame", strategy="translate"),
+            GlossaryEntry(source="Beyonders", target="Beyonders", strategy="translate"),
+            GlossaryEntry(source="Lumian", target="Lumian", strategy="keep"),
+        ]
+        cleaned, removed, normalized = clean_glossary_entries(entries)
+        sources = {e.source for e in cleaned}
+        self.assertEqual(removed, 3)
+        self.assertEqual(normalized, 1)
+        self.assertEqual(sources, {"Hidden Blade", "Beyonders", "Lumian"})
+        beyonders = next(e for e in cleaned if e.source == "Beyonders")
+        self.assertEqual(beyonders.strategy, "keep")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

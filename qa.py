@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 import re
 from typing import Optional
+import unicodedata
 
 from glossary import Glossary
 from translator_engine import fix_glued_punctuation
@@ -15,13 +16,39 @@ _IGNORABLE_WATERMARK_RE = re.compile(
     re.IGNORECASE,
 )
 
+_HOMOGLYPH_MAP = str.maketrans({
+    "ƒ": "f", "ſ": "f",
+    "г": "r", "ɾ": "r", "ŕ": "r", "ř": "r", "ʀ": "r",
+    "ē": "e", "ё": "e", "е": "e", "ℯ": "e", "є": "e", "э": "e",
+    "ɓ": "b", "Ь": "b", "ь": "b", "в": "b",
+    "૦": "o", "σ": "o", "ѳ": "o", "ο": "o", "о": "o", "0": "o", "ø": "o",
+    "ѵ": "v", "ν": "v",
+    "ɭ": "l", "1": "l", "ı": "i", "і": "i", "ι": "i",
+    "๓": "m", "м": "m",
+    "α": "a", "а": "a",
+    "с": "c", "ϲ": "c",
+    "η": "n", "п": "n", "и": "n",
+    "τ": "t", "т": "t",
+    "ω": "w", "ш": "w",
+})
+
+
+def _normalize_homoglyphs(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text or "")
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return stripped.lower().translate(_HOMOGLYPH_MAP)
+
 
 def _is_ignorable_identical(text: str) -> bool:
     """Return True for onomatopoeia repetitions or pirate-site watermarks allowed unchanged."""
     clean = (text or "").strip()
     if not clean:
         return True
-    if _IGNORABLE_WATERMARK_RE.search(clean) or any(0x1D400 <= ord(ch) <= 0x1D7FF for ch in clean):
+    if (
+        _IGNORABLE_WATERMARK_RE.search(clean)
+        or _IGNORABLE_WATERMARK_RE.search(_normalize_homoglyphs(clean))
+        or any(0x1D400 <= ord(ch) <= 0x1D7FF for ch in clean)
+    ):
         return True
     if len(clean) <= 45:
         words = [w.lower() for w in re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ]+", clean)]

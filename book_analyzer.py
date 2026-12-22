@@ -439,3 +439,48 @@ def auto_generate_book_glossary(
         if progress_cb:
             progress_cb(f"[Glossário Auto] Salvo automaticamente com {len(glossary.entries)} termos de alta frequência.")
     return glossary
+
+
+def clean_glossary_entries(entries: list[GlossaryEntry]) -> tuple[list[GlossaryEntry], int, int]:
+    """Remove generic/noisy terms and single-word translate entries that conflict with multi-word keep terms.
+
+    Returns (cleaned_entries, removed_count, normalized_to_keep_count).
+    """
+    keep_subwords: set[str] = set()
+    for e in entries:
+        if e.strategy == "keep":
+            parts = [w.strip("'-").lower() for w in e.source.split() if w.strip("'-")]
+            if len(parts) >= 2:
+                keep_subwords.update(parts)
+
+    cleaned: list[GlossaryEntry] = []
+    removed = 0
+    normalized = 0
+    for e in entries:
+        src = (e.source or "").strip()
+        if not src or _is_noisy_term(src):
+            removed += 1
+            continue
+        if (
+            e.strategy in ("translate", "adapt")
+            and " " not in src
+            and src.strip("'-").lower() in keep_subwords
+        ):
+            removed += 1
+            continue
+        if e.strategy in ("translate", "adapt") and e.target and src.lower() == e.target.strip().lower():
+            cleaned.append(
+                GlossaryEntry(
+                    source=src,
+                    target=src,
+                    strategy="keep",
+                    category=e.category,
+                    gender=e.gender,
+                    note=e.note,
+                )
+            )
+            normalized += 1
+            continue
+        cleaned.append(e)
+
+    return cleaned, removed, normalized

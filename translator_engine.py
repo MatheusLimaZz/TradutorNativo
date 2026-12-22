@@ -1507,6 +1507,13 @@ class GoogleBatchTranslator(BaseTranslator):
                 all_ok = False
         return text, all_ok
 
+    @staticmethod
+    def _term_pattern(source: str) -> re.Pattern:
+        """Match single capitalized words case-sensitively to avoid clobbering common lowercase nouns."""
+        clean = (source or "").strip()
+        flags = 0 if (" " not in clean and clean[:1].isupper()) else re.IGNORECASE
+        return re.compile(r"\b" + re.escape(clean) + r"\b", flags)
+
     def _protect_translate_terms(
         self,
         text: str,
@@ -1516,9 +1523,9 @@ class GoogleBatchTranslator(BaseTranslator):
         token_map: dict[int, GlossaryEntry] = {}
         sorted_entries = sorted(translate_entries, key=lambda e: len(e.source), reverse=True)
         for idx, entry in enumerate(sorted_entries):
-            if not entry.source or not entry.target:
+            if not entry.source or not entry.target or entry.source.lower() == entry.target.lower():
                 continue
-            pattern = re.compile(r"\b" + re.escape(entry.source) + r"\b", re.IGNORECASE)
+            pattern = self._term_pattern(entry.source)
             if pattern.search(text):
                 token = f"⟦ZQY{idx}⟧"
                 text = pattern.sub(token, text)
@@ -1755,7 +1762,12 @@ class GoogleBatchTranslator(BaseTranslator):
                         group[mid:], cancel_check=cancel_check, allow_protection=allow_protection
                     )
 
-        # Restore keep & translate tokens and handle lost-token fallback
+        # Restore translate tokens BEFORE keep tokens so translate sub-words can NEVER clobber keep names
+        effective_translate = sorted(
+            (e for e in translate_entries if e.source and e.target and e.source.lower() != e.target.lower()),
+            key=lambda e: len(e.source),
+            reverse=True,
+        )
         final_group: list[str] = []
         for i, text in enumerate(raw_res):
             k_map = keep_maps[i]
@@ -1765,9 +1777,10 @@ class GoogleBatchTranslator(BaseTranslator):
             lost_token = False
 
             if k_map:
-                seg_res, keep_ok = self._restore_keep_tokens(seg_res, k_map)
-                if not keep_ok:
-                    lost_token = True
+                for idx in k_map:
+                    if not re.search(r"⟦\s*ZQX\s*" + str(idx) + r"\s*⟧", seg_res, flags=re.IGNORECASE):
+                        lost_token = True
+                        break
             if t_map and not lost_token:
                 seg_res, trans_ok = self._restore_translate_tokens(seg_res, t_map)
                 if not trans_ok:
@@ -1776,14 +1789,26 @@ class GoogleBatchTranslator(BaseTranslator):
             if lost_token:
                 _log_event("[google:glossary] Token de proteção perdido no segmento. Retraduzindo sem proteção...")
                 seg_res = self._request_google(orig_text)
+                temp_k_map: dict[int, str] = {}
+                if keep_entries:
+                    seg_res, temp_k_map = self._protect_keep_terms(seg_res, keep_entries)
+                for entry in effective_translate:
+                    pat = self._term_pattern(entry.source)
+                    if pat.search(seg_res):
+                        seg_res = pat.sub(entry.target, seg_res)
+                if temp_k_map:
+                    seg_res, _ = self._restore_keep_tokens(seg_res, temp_k_map)
+            else:
+                for entry in effective_translate:
+                    pat = self._term_pattern(entry.source)
+                    if pat.search(seg_res):
+                        seg_res = pat.sub(entry.target, seg_res)
+                if k_map:
+                    seg_res, _ = self._restore_keep_tokens(seg_res, k_map)
 
-            # Secondary fallback for translate entries: substitute if English source remains literal
-            for entry in translate_entries:
-                if entry.source and entry.target and re.search(r"\b" + re.escape(entry.source) + r"\b", seg_res, flags=re.IGNORECASE):
-                    seg_res = re.sub(
-                        r"\b" + re.escape(entry.source) + r"\b", entry.target, seg_res, flags=re.IGNORECASE
-                    )
-                    _log_event(f"[google:glossary] Termo literal '{entry.source}' substituído por '{entry.target}'.")
+            if seg_res and seg_res != orig_text:
+                seg_res = fix_glued_punctuation(seg_res)
+                seg_res = normalize_quotes_like_source(orig_text, seg_res)
 
             final_group.append(seg_res)
 
