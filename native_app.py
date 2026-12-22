@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QStackedWidget,
@@ -95,10 +96,12 @@ from ui.dialogs import (
 )
 from ui.theme import (
     DARK_STYLESHEET,
+    FlowLayout,
     _NoWheelEventFilter,
     format_duration,
     format_reader_html,
     install_no_wheel_filters,
+    make_combo_responsive,
     resolve_clean_output_path,
     sanitize_output_stem,
 )
@@ -225,7 +228,7 @@ class MainWindow(QMainWindow):
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
         self.resize(1000, 840)
-        self.setMinimumSize(780, 620)
+        self.setMinimumSize(680, 560)
         self.setAcceptDrops(True)
 
         self.cache = TranslationCache()
@@ -284,6 +287,8 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.main_scroll = scroll
         container = QWidget()
         container.setObjectName("scrollContent")
         root_layout = QVBoxLayout(container)
@@ -329,6 +334,8 @@ class MainWindow(QMainWindow):
             "Tradução de Livros EPUB, PDF, MOBI e AZW3 • Google 4x Paralelo, IA em Nuvem & IA Local"
         )
         sub_lbl.setObjectName("subtitleLabel")
+        sub_lbl.setWordWrap(True)
+        sub_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         title_col.addLayout(title_line)
         title_col.addWidget(sub_lbl)
         header_row.addLayout(title_col, 1)
@@ -339,11 +346,11 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(header_card)
 
         # Status Group (Unified Local AI + Calibre + Cache)
-        status_group = QGroupBox("Status do Sistema & IA Local")
+        status_group = QGroupBox("Status do Sistema && IA Local")
         status_layout = QVBoxLayout(status_group)
         status_layout.setSpacing(10)
 
-        badges_row = QHBoxLayout()
+        badges_row = FlowLayout(h_spacing=8, v_spacing=8)
         self.lbl_local_ai_badge = QLabel("● IA Local: verificando...")
         self.lbl_local_ai_badge.setProperty("class", "badge")
         self.lbl_calibre_badge = QLabel("● Calibre: verificando...")
@@ -354,7 +361,6 @@ class MainWindow(QMainWindow):
         badges_row.addWidget(self.lbl_local_ai_badge)
         badges_row.addWidget(self.lbl_calibre_badge)
         badges_row.addWidget(self.lbl_cache_badge)
-        badges_row.addStretch(1)
 
         self.btn_refresh = QPushButton("Atualizar Status")
         self.btn_refresh.clicked.connect(self.refresh_status)
@@ -365,8 +371,10 @@ class MainWindow(QMainWindow):
         status_layout.addLayout(badges_row)
 
         urls_grid = QGridLayout()
+        urls_grid.setColumnStretch(1, 1)
         urls_grid.addWidget(QLabel("Baixar no Ollama:"), 0, 0)
         self.pull_combo = QComboBox()
+        make_combo_responsive(self.pull_combo, min_chars=6)
         self.pull_combo.addItem("gemma3:4b (Recomendado RTX 3050 ~3.3 GB)", "gemma3:4b")
         self.pull_combo.addItem("qwen2.5:7b (Máxima qualidade ~4.7 GB)", "qwen2.5:7b")
         self.pull_combo.addItem("llama3.2:3b (Ultra leve ~2.0 GB)", "llama3.2:3b")
@@ -378,6 +386,7 @@ class MainWindow(QMainWindow):
 
         self.lbl_pull_status = QLabel("URLs dos servidores locais (Ollama/LM Studio) configuráveis em 'Editar Perfis...'.")
         self.lbl_pull_status.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        self.lbl_pull_status.setWordWrap(True)
         urls_grid.addWidget(self.lbl_pull_status, 1, 0, 1, 4)
         status_layout.addLayout(urls_grid)
         root_layout.addWidget(status_group)
@@ -390,9 +399,11 @@ class MainWindow(QMainWindow):
         dz_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_drop_title = QLabel("Arraste seu livro (.epub, .pdf, .mobi, .azw3) aqui ou clique para escolher")
         self.lbl_drop_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_drop_title.setWordWrap(True)
         self.lbl_drop_title.setStyleSheet("font-weight: 600; font-size: 14px; color: #e2e8f0;")
         self.lbl_selected_file = QLabel("Nenhum arquivo selecionado")
         self.lbl_selected_file.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_selected_file.setWordWrap(True)
         self.lbl_selected_file.setStyleSheet("color: #38bdf8; font-weight: 600;")
         dz_layout.addWidget(self.lbl_drop_title)
         dz_layout.addWidget(self.lbl_selected_file)
@@ -404,14 +415,17 @@ class MainWindow(QMainWindow):
 
         # Recent Books History + Batch Queue controls
         recent_row = QHBoxLayout()
+        recent_row.setSpacing(6)
         recent_row.addWidget(QLabel("Recentes:"))
         self.recent_books_combo = QComboBox()
-        self.recent_books_combo.setMinimumWidth(260)
+        make_combo_responsive(self.recent_books_combo, min_chars=6)
         self.btn_load_recent = QPushButton("Carregar")
+        self.btn_load_recent.setToolTip("Carregar o livro recente selecionado")
         self.btn_load_recent.clicked.connect(lambda: self._load_selected_recent(open_reader=False))
-        self.btn_read_recent = QPushButton("Abrir no Leitor")
+        self.btn_read_recent = QPushButton("Leitor")
+        self.btn_read_recent.setToolTip("Abrir o livro recente diretamente na aba Leitor ao Vivo")
         self.btn_read_recent.clicked.connect(lambda: self._load_selected_recent(open_reader=True))
-        self.btn_add_queue = QPushButton("+ Adicionar à Fila")
+        self.btn_add_queue = QPushButton("+ Fila")
         self.btn_add_queue.setToolTip("Adicionar vários livros (ex.: volumes de uma série) para traduzir em sequência")
         self.btn_add_queue.clicked.connect(self._add_files_to_queue)
         recent_row.addWidget(self.recent_books_combo, 1)
@@ -424,7 +438,7 @@ class MainWindow(QMainWindow):
         queue_layout = QVBoxLayout(self.queue_container)
         queue_layout.setContentsMargins(0, 4, 0, 0)
         queue_layout.setSpacing(6)
-        q_header = QHBoxLayout()
+        q_header = FlowLayout(h_spacing=8, v_spacing=6)
         self.lbl_queue_title = QLabel("<b>Fila de Livros (0):</b>")
         self.chk_share_queue_glossary = QCheckBox("Compartilhar glossário da série na fila")
         self.chk_share_queue_glossary.setChecked(True)
@@ -434,7 +448,6 @@ class MainWindow(QMainWindow):
         self.btn_clear_queue.clicked.connect(self._clear_queue)
         q_header.addWidget(self.lbl_queue_title)
         q_header.addWidget(self.chk_share_queue_glossary)
-        q_header.addStretch(1)
         q_header.addWidget(self.btn_remove_queue)
         q_header.addWidget(self.btn_clear_queue)
         queue_layout.addLayout(q_header)
@@ -458,14 +471,17 @@ class MainWindow(QMainWindow):
 
         root_layout.addWidget(file_group)
 
-        # Translation Settings Group
-        cfg_group = QGroupBox("2. Configurações de Tradução & Pasta de Destino")
+        # Translation Settings Group (2-column responsive layout)
+        cfg_group = QGroupBox("2. Configurações de Tradução && Pasta de Destino")
         cfg_grid = QGridLayout(cfg_group)
-        cfg_grid.setHorizontalSpacing(12)
+        cfg_grid.setHorizontalSpacing(10)
         cfg_grid.setVerticalSpacing(10)
+        cfg_grid.setColumnStretch(0, 0)
+        cfg_grid.setColumnStretch(1, 1)
 
-        cfg_grid.addWidget(QLabel("Motor de Tradução:"), 0, 0)
+        cfg_grid.addWidget(QLabel("Motor:"), 0, 0)
         self.engine_combo = QComboBox()
+        make_combo_responsive(self.engine_combo, min_chars=6)
         self.engine_combo.addItem("Google Translate (Gratuito — 4x Paralelo)", "google")
         self.engine_combo.addItem("IA em Nuvem (Gemini, Groq, OpenRouter...)", "openai_compat")
         self.engine_combo.addItem("IA Local (Ollama, LM Studio e servidores /v1)", "local_llm")
@@ -475,10 +491,12 @@ class MainWindow(QMainWindow):
 
         self.lbl_provider = QLabel("Perfil:")
         self.lbl_provider.hide()
-        cfg_grid.addWidget(self.lbl_provider, 0, 2)
+        cfg_grid.addWidget(self.lbl_provider, 1, 0)
 
         self.provider_row = QHBoxLayout()
+        self.provider_row.setContentsMargins(0, 0, 0, 0)
         self.provider_combo = QComboBox()
+        make_combo_responsive(self.provider_combo, min_chars=6)
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         self.btn_edit_providers = QPushButton("Editar Perfis...")
         self.btn_edit_providers.clicked.connect(self._open_provider_dialog)
@@ -487,15 +505,16 @@ class MainWindow(QMainWindow):
         self.provider_widget = QWidget()
         self.provider_widget.setLayout(self.provider_row)
         self.provider_widget.hide()
-        cfg_grid.addWidget(self.provider_widget, 0, 3)
+        cfg_grid.addWidget(self.provider_widget, 1, 1)
 
         self.lbl_model = QLabel("Modelo Local:")
         self.lbl_model.hide()
-        cfg_grid.addWidget(self.lbl_model, 1, 0)
+        cfg_grid.addWidget(self.lbl_model, 2, 0)
         local_model_row = QHBoxLayout()
         local_model_row.setContentsMargins(0, 0, 0, 0)
         self.model_combo = QComboBox()
         self.model_combo.setEditable(True)
+        make_combo_responsive(self.model_combo, min_chars=6)
         self.btn_refresh_local_models = QPushButton("↻")
         self.btn_refresh_local_models.setToolTip("Atualizar lista de modelos locais disponíveis")
         self.btn_refresh_local_models.setFixedWidth(36)
@@ -505,10 +524,13 @@ class MainWindow(QMainWindow):
         self.local_model_widget = QWidget()
         self.local_model_widget.setLayout(local_model_row)
         self.local_model_widget.hide()
-        cfg_grid.addWidget(self.local_model_widget, 1, 1, 1, 3)
+        cfg_grid.addWidget(self.local_model_widget, 2, 1)
 
-        cfg_grid.addWidget(QLabel("Idioma de Origem:"), 2, 0)
+        cfg_grid.addWidget(QLabel("Idiomas:"), 3, 0)
+        langs_row = QHBoxLayout()
+        langs_row.setSpacing(8)
         self.source_combo = QComboBox()
+        make_combo_responsive(self.source_combo, min_chars=6)
         for label, val in [
             ("Detectar automaticamente", "auto"),
             ("Inglês (English)", "English"),
@@ -522,10 +544,9 @@ class MainWindow(QMainWindow):
             ("Russo (Russian)", "Russian"),
         ]:
             self.source_combo.addItem(label, val)
-        cfg_grid.addWidget(self.source_combo, 2, 1)
 
-        cfg_grid.addWidget(QLabel("Idioma de Destino:"), 2, 2)
         self.target_combo = QComboBox()
+        make_combo_responsive(self.target_combo, min_chars=6)
         for label, val in [
             ("Português (Brasil)", "Português do Brasil"),
             ("Inglês (English)", "English"),
@@ -535,18 +556,25 @@ class MainWindow(QMainWindow):
             ("Italiano (Italian)", "Italian"),
         ]:
             self.target_combo.addItem(label, val)
-        cfg_grid.addWidget(self.target_combo, 2, 3)
 
-        cfg_grid.addWidget(QLabel("Saída p/ MOBI/AZW3:"), 3, 0)
+        langs_row.addWidget(self.source_combo, 1)
+        langs_row.addWidget(QLabel("→"))
+        langs_row.addWidget(self.target_combo, 1)
+        cfg_grid.addLayout(langs_row, 3, 1)
+
+        cfg_grid.addWidget(QLabel("Saída MOBI/AZW3:"), 4, 0)
         self.mobi_combo = QComboBox()
+        make_combo_responsive(self.mobi_combo, min_chars=6)
         self.mobi_combo.addItem("Manter .mobi (via Calibre)", "mobi")
         self.mobi_combo.addItem("Gerar .epub (estrutura mais fiel)", "epub")
         self.mobi_combo.addItem("Gerar .azw3 (via Calibre)", "azw3")
-        cfg_grid.addWidget(self.mobi_combo, 3, 1)
+        cfg_grid.addWidget(self.mobi_combo, 4, 1)
 
-        opt_row = QHBoxLayout()
-        self.bilingual_check = QCheckBox("Modo Bilíngue (original acima)")
-        self.editorial_chk = QCheckBox("Padrão editorial PT-BR (travessões)")
+        opt_row = FlowLayout(h_spacing=14, v_spacing=6)
+        self.bilingual_check = QCheckBox("Modo Bilíngue")
+        self.bilingual_check.setToolTip("Mantém o texto original acima de cada parágrafo traduzido")
+        self.editorial_chk = QCheckBox("Editorial PT-BR (travessões)")
+        self.editorial_chk.setToolTip("Converte diálogos entre aspas para travessão e normaliza reticências/espaços")
         self.editorial_chk.toggled.connect(lambda v: save_settings({"editorial_ptbr": v}))
         self.context_chk = QCheckBox("Contexto entre lotes (LLMs)")
         self.context_chk.setChecked(True)
@@ -554,10 +582,10 @@ class MainWindow(QMainWindow):
         opt_row.addWidget(self.bilingual_check)
         opt_row.addWidget(self.editorial_chk)
         opt_row.addWidget(self.context_chk)
-        cfg_grid.addLayout(opt_row, 3, 2, 1, 2)
+        cfg_grid.addLayout(opt_row, 5, 0, 1, 2)
 
-        self.lbl_glossary = QLabel("Glossário / Instruções p/ IA (opcional):")
-        cfg_grid.addWidget(self.lbl_glossary, 4, 0, Qt.AlignmentFlag.AlignTop)
+        self.lbl_glossary = QLabel("Glossário:")
+        cfg_grid.addWidget(self.lbl_glossary, 6, 0, Qt.AlignmentFlag.AlignTop)
         gloss_row = QHBoxLayout()
         self.glossary_edit = QPlainTextEdit()
         self.glossary_edit.setMaximumHeight(64)
@@ -569,10 +597,12 @@ class MainWindow(QMainWindow):
         self.btn_manage_glossary.setToolTip("Abrir painel visual de termos, entidades e glossário deste livro")
         self.btn_manage_glossary.clicked.connect(self._open_glossary_dialog)
         gloss_row.addWidget(self.btn_manage_glossary)
-        cfg_grid.addLayout(gloss_row, 4, 1, 1, 3)
+        cfg_grid.addLayout(gloss_row, 6, 1)
 
-        cfg_grid.addWidget(QLabel("Intervalo:"), 5, 0)
-        range_row = QHBoxLayout()
+        cfg_grid.addWidget(QLabel("Intervalo:"), 7, 0, Qt.AlignmentFlag.AlignTop)
+        range_col = QVBoxLayout()
+        range_col.setSpacing(6)
+        range_radios = FlowLayout(h_spacing=12, v_spacing=4)
         self.range_group = QButtonGroup(self)
         self.radio_entire_book = QRadioButton("Livro inteiro")
         self.radio_entire_book.setChecked(True)
@@ -580,36 +610,42 @@ class MainWindow(QMainWindow):
         self.range_group.addButton(self.radio_entire_book)
         self.range_group.addButton(self.radio_range_book)
 
+        self.lbl_units_info = QLabel("")
+        self.lbl_units_info.setStyleSheet("color: #64748b; font-size: 11px;")
+        self.lbl_units_info.setWordWrap(True)
+
+        range_radios.addWidget(self.radio_entire_book)
+        range_radios.addWidget(self.radio_range_book)
+        range_radios.addWidget(self.lbl_units_info)
+        range_col.addLayout(range_radios)
+
+        range_combos_row = QHBoxLayout()
+        range_combos_row.setSpacing(8)
         self.combo_range_start = QComboBox()
-        self.combo_range_start.setMinimumWidth(160)
+        make_combo_responsive(self.combo_range_start, min_chars=6)
         self.combo_range_start.setEnabled(False)
 
         self.lbl_range_to = QLabel("até:")
         self.lbl_range_to.setEnabled(False)
 
         self.combo_range_end = QComboBox()
-        self.combo_range_end.setMinimumWidth(160)
+        make_combo_responsive(self.combo_range_end, min_chars=6)
         self.combo_range_end.setEnabled(False)
-
-        self.lbl_units_info = QLabel("")
-        self.lbl_units_info.setStyleSheet("color: #64748b; font-size: 11px;")
 
         self.radio_range_book.toggled.connect(self._on_range_toggled)
 
-        range_row.addWidget(self.radio_entire_book)
-        range_row.addWidget(self.radio_range_book)
-        range_row.addWidget(self.combo_range_start)
-        range_row.addWidget(self.lbl_range_to)
-        range_row.addWidget(self.combo_range_end)
-        range_row.addWidget(self.lbl_units_info)
-        range_row.addStretch(1)
-        cfg_grid.addLayout(range_row, 5, 1, 1, 3)
+        range_combos_row.addWidget(self.combo_range_start, 1)
+        range_combos_row.addWidget(self.lbl_range_to)
+        range_combos_row.addWidget(self.combo_range_end, 1)
+        range_col.addLayout(range_combos_row)
+        cfg_grid.addLayout(range_col, 7, 1)
 
-        checks_row6 = QHBoxLayout()
-        self.chk_skip_non_narrative = QCheckBox("Pular elementos não narrativos (Capa, Folha de Rosto, Ficha, Sumário)")
+        checks_row6 = FlowLayout(h_spacing=14, v_spacing=6)
+        self.chk_skip_non_narrative = QCheckBox("Pular pré/pós-textuais (Capa, Sumário)")
+        self.chk_skip_non_narrative.setToolTip("Pula Capa, Folha de Rosto, Ficha Catalográfica, Copyright e Sumário")
         self.chk_skip_non_narrative.setChecked(True)
         self.chk_skip_non_narrative.toggled.connect(self._on_skip_non_narrative_toggled)
-        self.auto_glossary_chk = QCheckBox("Gerar glossário automático antes de traduzir")
+        self.auto_glossary_chk = QCheckBox("Glossário automático pré-tradução")
         self.auto_glossary_chk.setChecked(True)
         self.auto_glossary_chk.setToolTip(
             "Analisa o livro e cria um glossário consistente automaticamente antes da tradução se o livro ainda não tiver um"
@@ -617,23 +653,24 @@ class MainWindow(QMainWindow):
         self.auto_glossary_chk.toggled.connect(lambda v: save_settings({"auto_glossary": v}))
         checks_row6.addWidget(self.chk_skip_non_narrative)
         checks_row6.addWidget(self.auto_glossary_chk)
-        checks_row6.addStretch(1)
-        cfg_grid.addLayout(checks_row6, 6, 1, 1, 3)
+        cfg_grid.addLayout(checks_row6, 8, 0, 1, 2)
 
-        cfg_grid.addWidget(QLabel("Salvar livros em:"), 7, 0)
+        cfg_grid.addWidget(QLabel("Pasta de saída:"), 9, 0)
         out_row = QHBoxLayout()
         self.output_dir_edit = QLineEdit(DEFAULT_OUTPUT_DIR)
         self.output_dir_edit.editingFinished.connect(self._persist_output_dir)
-        self.btn_pick_dir = QPushButton("Escolher Pasta...")
+        self.btn_pick_dir = QPushButton("Escolher...")
+        self.btn_pick_dir.setToolTip("Escolher pasta de destino para salvar livros traduzidos")
         self.btn_pick_dir.clicked.connect(self._pick_output_dir)
-        self.btn_open_dir = QPushButton("Abrir Pasta")
+        self.btn_open_dir = QPushButton("Abrir")
+        self.btn_open_dir.setToolTip("Abrir pasta de saída no Explorer")
         self.btn_open_dir.clicked.connect(lambda: self._open_in_explorer(self.output_dir_edit.text().strip()))
         out_row.addWidget(self.output_dir_edit, 1)
         out_row.addWidget(self.btn_pick_dir)
         out_row.addWidget(self.btn_open_dir)
-        cfg_grid.addLayout(out_row, 7, 1, 1, 3)
+        cfg_grid.addLayout(out_row, 9, 1)
 
-        btn_start_row = QHBoxLayout()
+        btn_start_row = FlowLayout(h_spacing=8, v_spacing=8)
         self.btn_start = QPushButton("Iniciar Tradução")
         self.btn_start.setObjectName("btnPrimary")
         self.btn_start.clicked.connect(self._start_translation)
@@ -645,8 +682,7 @@ class MainWindow(QMainWindow):
         btn_start_row.addWidget(self.btn_start)
         btn_start_row.addWidget(self.btn_preview)
         btn_start_row.addWidget(self.btn_estimate)
-        btn_start_row.addStretch(1)
-        cfg_grid.addLayout(btn_start_row, 8, 0, 1, 4)
+        cfg_grid.addLayout(btn_start_row, 10, 0, 1, 2)
 
         root_layout.addWidget(cfg_group)
 
@@ -658,6 +694,7 @@ class MainWindow(QMainWindow):
         prog_top = QHBoxLayout()
         self.lbl_step = QLabel("Pronto para traduzir.")
         self.lbl_step.setStyleSheet("font-weight: 600; color: #f8fafc;")
+        self.lbl_step.setWordWrap(True)
         self.lbl_metrics = QLabel("")
         self.lbl_metrics.setStyleSheet("color: #38bdf8; font-weight: 600;")
         prog_top.addWidget(self.lbl_step, 1)
@@ -683,7 +720,7 @@ class MainWindow(QMainWindow):
         )
         prog_layout.addWidget(self.logs_edit)
 
-        prog_btns = QHBoxLayout()
+        prog_btns = FlowLayout(h_spacing=8, v_spacing=8)
         self.btn_cancel = QPushButton("Cancelar / Pausar (Salva Cache)")
         self.btn_cancel.setObjectName("btnDanger")
         self.btn_cancel.setEnabled(False)
@@ -726,7 +763,6 @@ class MainWindow(QMainWindow):
         prog_btns.addWidget(self.btn_send_calibre)
         prog_btns.addWidget(self.btn_save_as)
         prog_btns.addWidget(self.btn_retranslate_qa)
-        prog_btns.addStretch(1)
         prog_layout.addLayout(prog_btns)
 
         root_layout.addWidget(prog_group)
@@ -749,14 +785,15 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(10)
 
-        top_bar = QHBoxLayout()
         self.lbl_reader_book = QLabel("<b>Nenhum livro selecionado</b>")
         self.lbl_reader_book.setStyleSheet("font-size: 13px; color: #38bdf8;")
-        top_bar.addWidget(self.lbl_reader_book)
-        top_bar.addStretch(1)
+        self.lbl_reader_book.setWordWrap(True)
+        layout.addWidget(self.lbl_reader_book)
 
+        top_bar = FlowLayout(h_spacing=8, v_spacing=6)
         top_bar.addWidget(QLabel("Modo:"))
         self.reader_mode_combo = QComboBox()
+        make_combo_responsive(self.reader_mode_combo, min_chars=18)
         self.reader_mode_combo.addItem("Modo Leitura (Texto Fluido)", "reading")
         self.reader_mode_combo.addItem("Modo Comparação (Lado a Lado)", "compare")
         self.reader_mode_combo.currentIndexChanged.connect(self._on_reader_mode_changed)
@@ -1541,11 +1578,16 @@ class MainWindow(QMainWindow):
                 continue
             seen_paths.add(in_path)
             bname = os.path.basename(in_path)
+            clean_name = sanitize_output_stem(os.path.splitext(bname)[0])
+            if len(clean_name) > 52:
+                clean_name = clean_name[:49].rstrip() + "..."
             done_c = int(job.get("done_chapters") or 0)
             tot_c = int(job.get("total_chapters") or 0)
             st = job.get("status") or ""
             exists_mark = "" if os.path.exists(in_path) else " [movido]"
-            self.recent_books_combo.addItem(f"{bname} ({done_c}/{tot_c} caps • {st}){exists_mark}", in_path)
+            idx = self.recent_books_combo.count()
+            self.recent_books_combo.addItem(f"{clean_name} ({done_c}/{tot_c} caps • {st}){exists_mark}", in_path)
+            self.recent_books_combo.setItemData(idx, in_path, Qt.ItemDataRole.ToolTipRole)
 
     def _load_selected_recent(self, open_reader: bool = False) -> None:
         path = self.recent_books_combo.currentData()

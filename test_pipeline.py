@@ -2528,6 +2528,78 @@ class BookTranslatorTests(unittest.TestCase):
         self.assertIs(native_app.format_reader_html, ui_fmt)
         self.assertTrue(len(DARK_STYLESHEET) > 200)
 
+    def test_native_app_responsive_layout_no_horizontal_overflow(self) -> None:
+        """MainWindow fits cleanly inside a 720px-wide window even with 180-char filenames in combos."""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication, QGroupBox
+        import native_app
+
+        app = QApplication.instance() or QApplication([])
+        iso_settings = os.path.join(self.tmpdir, "resp_settings.json")
+        iso_out = os.path.join(self.tmpdir, "resp_out")
+        iso_db = os.path.join(self.tmpdir, "resp_cache.db")
+
+        with (
+            patch.object(native_app, "SETTINGS_PATH", iso_settings),
+            patch.object(native_app, "DEFAULT_OUTPUT_DIR", iso_out),
+            patch.object(native_app, "TranslationCache", lambda: TranslationCache(iso_db)),
+            patch.object(native_app.StatusWorker, "start", lambda _s: None),
+        ):
+            win = native_app.MainWindow()
+            try:
+                long_title = (
+                    "Circle of Inevitability - Volume 5 Demoness -- Cuttlefish That Loves Diving "
+                    "-- Lord of Mysteries, 5 -- 4da3410ba0ccbb2091234567890abcdef -- Anna's Archive.epub"
+                )
+                win.recent_books_combo.clear()
+                win.recent_books_combo.addItem(long_title, long_title)
+                win.combo_range_start.addItem("Cap. 1 — " + ("Título Muito Longo " * 6), 1)
+                win.combo_range_end.addItem("Cap. 120 — " + ("Outro Título Extenso " * 6), 120)
+
+                win.resize(720, 760)
+                win.show()
+                app.processEvents()
+                app.processEvents()
+
+                scroll = win.main_scroll
+                self.assertLessEqual(
+                    scroll.widget().minimumSizeHint().width(),
+                    720,
+                    f"scrollContent minWidth overflowed 720px: {scroll.widget().minimumSizeHint().width()}",
+                )
+                self.assertEqual(
+                    scroll.horizontalScrollBar().maximum(),
+                    0,
+                    f"Unexpected horizontal scrollbar overflow: {scroll.horizontalScrollBar().maximum()}",
+                )
+                self.assertLessEqual(win.recent_books_combo.width(), win.width())
+                self.assertLessEqual(win.btn_add_queue.geometry().right(), scroll.viewport().width())
+
+                # Also verify with Cloud/Provider row visible (openai_compat)
+                cloud_idx = win.engine_combo.findData("openai_compat")
+                self.assertGreaterEqual(cloud_idx, 0)
+                win.engine_combo.setCurrentIndex(cloud_idx)
+                app.processEvents()
+                app.processEvents()
+                self.assertLessEqual(
+                    scroll.widget().minimumSizeHint().width(),
+                    720,
+                    f"scrollContent minWidth overflowed 720px in cloud mode: {scroll.widget().minimumSizeHint().width()}",
+                )
+                self.assertEqual(
+                    scroll.horizontalScrollBar().maximum(),
+                    0,
+                    f"Unexpected horizontal scrollbar overflow in cloud mode: {scroll.horizontalScrollBar().maximum()}",
+                )
+
+                # Verify GroupBox titles escape '&' as '&&'
+                for gb in win.findChildren(QGroupBox):
+                    title = gb.title()
+                    if "&" in title:
+                        self.assertIn("&&", title, f"Unescaped '&' mnemonic in QGroupBox title: {title!r}")
+            finally:
+                win.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

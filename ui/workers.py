@@ -79,7 +79,10 @@ class StatusWorker(QObject):
         try:
             local_info = discover_local_servers(self.ollama_url, self.lmstudio_url)
             ebook_convert = find_ebook_convert()
-            cache_count = self.cache.count()
+            try:
+                cache_count = self.cache.count()
+            except Exception:
+                cache_count = 0
 
             self.status_ready.emit(
                 {
