@@ -14,7 +14,7 @@
   * `f4a40f4` — Responsividade completa da UI (grade de 2 colunas, `FlowLayout`, `make_combo_responsive()`, escape `&&`, teste automatizado em 720px).
   * `aa2ed61` — v2.1: arquitetura modular (`engine/`, `ui/`), glossário `translate` com concordância de gênero PT-BR no Google, Fila de Livros (Batch Queue), Livros Recentes, Estimador de Tokens/Cache, `QAInspectionDialog`, perfil `gemini_flash_lite`, CLI completa e integração total de MOBI/AZW3.
 * **Testes verificados (v2.2):**
-  * **85/85 testes unitários** passando (`test_pipeline.py`).
+  * **87/87 testes unitários** passando (`test_pipeline.py`).
   * **14/14 pipelines** passando (`smoke_test.py` cobrindo `google`, `ollama`, `lmstudio`, `local_llm`, `openai_compat`, `hybrid` em EPUB e PDF).
   * **Teste real com livro (`Circle of Inevitability - Volume 8`, caps. 1116–1117):** 180 segmentos em 5,58s (`32,3 blocos/s`), **100% conforme no QA (180/180)**, 2/2 watermarks removidas no EPUB final e inspeção visual em `1000x840` e `720x760` (`hscroll_max = 0`).
 * **Melhorias v2.2 (pendentes de commit):**
@@ -35,7 +35,7 @@
     * Seções retráteis `"⚙ Personalizar Opções Avançadas"` (fechada por padrão) e `"⬇ Baixar no Ollama"`, trazendo `🚀 Traduzir Livro`, `Preview` e `Estimar` acima da dobra, com **0 overflow horizontal** verificado em `680px`, `720px`, `1000px` e `1440px` (colapsado e expandido).
     * Aba **Leitor ao Vivo** com controles `A-` / `A+` (zoom de fonte) e `← Cap. Anterior` / `Próximo Cap. →`.
     * `QAInspectionDialog` com resumo por tipo de problema, busca rápida, filtro por categoria e botão **✓ Aprovar / Ignorar** (`manual=1` via `TranslationCache.get_manual_keys`, permanentemente respeitado pelo QA e Auto-QA).
-    * `apply_dark_palette(app)` (tema escuro Fusion com checkboxes/radios nativos nítidos), badge `v2.2`, barra de progresso visível acima da dobra em `1000x840`, seletor `Saída MOBI/AZW3` contextual e backoff adaptativo de concorrência em HTTP 429 no `OpenAICompatibleTranslator`.
+    * `apply_dark_palette(app)` (tema escuro Fusion com checkboxes/radios nativos nítidos), badge `v2.2`, barra de progresso visível acima da dobra em `1000x840`, seletor `Saída MOBI/AZW3` contextual, backoff/cooldown global compartilhado em HTTP 429, progresso estritamente monotônico em streaming paralelo, logs de progresso sem flood, perfil nativo `llamacpp_local` (:8080, `workers=2`) e launcher `Iniciar_LlamaServer_RTX3050.bat`.
 * **Build portátil atualizada:** `dist\TradutorNativo\TradutorNativo.exe` (gerada via `build_exe.bat --no-pause`).
 
 ---
@@ -75,7 +75,7 @@
 ## 5. Comandos Rápidos de Verificação e Build (PowerShell)
 
 ```powershell
-# Testes unitários (85 testes)
+# Testes unitários (87 testes)
 $env:QT_QPA_PLATFORM="offscreen"; .venv\Scripts\python.exe -m unittest test_pipeline.py -q
 
 # Smoke test ponta a ponta (14 pipelines)

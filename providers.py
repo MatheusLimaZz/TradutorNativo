@@ -103,6 +103,17 @@ DEFAULT_PROFILES: list[ProviderProfile] = [
         compact_format=True,
     ),
     ProviderProfile(
+        id="llamacpp_local",
+        name="llama.cpp / llama-server (RTX Rápido :8080)",
+        base_url="http://localhost:8080/v1",
+        model="local-model",
+        cache_namespace="llamacpp",
+        workers=2,
+        max_batch_chars=3600,
+        max_batch_items=20,
+        compact_format=True,
+    ),
+    ProviderProfile(
         id="gemini_flash",
         name="Google Gemini Flash (Nuvem /v1)",
         base_url="https://generativelanguage.googleapis.com/v1beta/openai",
@@ -326,7 +337,8 @@ def discover_local_servers(
     for p in discovered_ports:
         if (p == 11434 and ollama_info["online"]) or (p == 1234 and lmstudio_info["online"]):
             continue
-        servers.append({"name": f"Local :{p}", "models": [], "url": f"http://localhost:{p}/v1"})
+        srv_name = "llama-server (:8080)" if p == 8080 else f"Local :{p}"
+        servers.append({"name": srv_name, "models": [], "url": f"http://localhost:{p}/v1"})
 
     return {
         "ollama": ollama_info,

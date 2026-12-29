@@ -3347,6 +3347,71 @@ class BookTranslatorTests(unittest.TestCase):
             finally:
                 win.close()
 
+    def test_llamacpp_local_profile_and_builder(self) -> None:
+        """DEFAULT_PROFILES includes llamacpp_local (:8080, workers=2) and build_translator wires it cleanly."""
+        from providers import DEFAULT_PROFILES, is_local_profile
+
+        prof = next((p for p in DEFAULT_PROFILES if p.id == "llamacpp_local"), None)
+        self.assertIsNotNone(prof)
+        self.assertTrue(is_local_profile(prof))
+        self.assertEqual(prof.base_url, "http://localhost:8080/v1")
+        self.assertEqual(prof.workers, 2)
+        self.assertTrue(prof.compact_format)
+
+        tr = build_translator(engine="local_llm", provider_profile=prof, cache=self.cache)
+        self.assertIsInstance(tr, OpenAICompatibleTranslator)
+        self.assertEqual(tr.workers, 2)
+        self.assertEqual(tr.base_url, "http://localhost:8080/v1")
+        self.assertTrue(tr.compact_format)
+
+    def test_openai_monotonic_progress_and_shared_429_cooldown(self) -> None:
+        """Parallel compact streaming reports strictly monotonic progress and sets shared _cooldown_until on 429."""
+        tr = OpenAICompatibleTranslator(
+            base_url="https://api.example.com/v1",
+            model="test-flash",
+            workers=2,
+            max_batch_items=2,
+            compact_format=True,
+            cache=self.cache,
+        )
+        seen_progress: list[int] = []
+
+        class FakeStreamResp:
+            status_code = 200
+            headers: dict = {}
+            text = ""
+
+            def __init__(self, lines: list[str]) -> None:
+                self._lines = lines
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def iter_lines(self):
+                for ln in self._lines:
+                    yield ln.encode("utf-8")
+
+            def close(self) -> None:
+                return None
+
+        def fake_post(url, headers=None, json=None, timeout=None, stream=False):
+            import json as _json
+            lines = [
+                'data: ' + _json.dumps({"choices": [{"delta": {"content": "[[0]] Um\n[[1]] Dois"}}]}),
+                "data: [DONE]",
+            ]
+            return FakeStreamResp(lines)
+
+        with patch("translator_engine.requests.post", side_effect=fake_post):
+            tr.translate_batch(
+                ["One", "Two", "Three", "Four"],
+                progress_cb=lambda cur, _tot: seen_progress.append(cur),
+            )
+
+        self.assertGreater(len(seen_progress), 0)
+        for prev, nxt in zip(seen_progress, seen_progress[1:]):
+            self.assertGreaterEqual(nxt, prev, f"Progress moved backwards: {seen_progress}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -593,9 +593,29 @@ class TranslationWorker(QThread):
             strip_watermarks = bool(self.settings.get("strip_watermarks", True))
             auto_qa_fix = bool(self.settings.get("auto_qa_fix", False))
 
+            last_logged_cur = -1
+            last_logged_ts = 0.0
+
             def _on_progress(current: int, total: int, message: str) -> None:
-                self.progress_changed.emit(int(current), max(1, int(total)), message)
-                self._emit_log(message)
+                nonlocal last_logged_cur, last_logged_ts
+                cur_i = int(current)
+                tot_i = max(1, int(total))
+                self.progress_changed.emit(cur_i, tot_i, message)
+                if message.startswith("Traduzindo: "):
+                    now = time.monotonic()
+                    step = max(25, tot_i // 15)
+                    if (
+                        cur_i == 0
+                        or cur_i >= tot_i
+                        or last_logged_cur < 0
+                        or (cur_i - last_logged_cur) >= step
+                        or (now - last_logged_ts) >= 4.0
+                    ):
+                        last_logged_cur = cur_i
+                        last_logged_ts = now
+                        self._emit_log(message)
+                else:
+                    self._emit_log(message)
 
             final_path = translate_book(
                 input_path=self.input_path,

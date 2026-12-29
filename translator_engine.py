@@ -790,6 +790,7 @@ class OpenAICompatibleTranslator(BaseTranslator):
         self._rate_limit_lock = threading.Lock()
         self._rate_limit_gate = threading.Lock()
         self._last_429_ts: float = 0.0
+        self._cooldown_until: float = 0.0
         self.usage_stats: dict[str, int] = {
             "prompt_tokens": 0,
             "completion_tokens": 0,
@@ -948,6 +949,10 @@ class OpenAICompatibleTranslator(BaseTranslator):
         while True:
             if cancel_check and cancel_check():
                 raise TranslationCancelled("Tradução cancelada pelo usuário.")
+            with self._rate_limit_lock:
+                cooldown_rem = self._cooldown_until - time.monotonic()
+            if cooldown_rem > 0:
+                _sleep_with_cancel(cooldown_rem, cancel_check)
             try:
                 t0 = time.monotonic()
                 if _in_rate_limit_cooldown():
@@ -988,6 +993,8 @@ class OpenAICompatibleTranslator(BaseTranslator):
                         if parsed_delay is not None
                         else min(60.0, 5.0 * (2 ** (rate_attempts - 1)))
                     )
+                    with self._rate_limit_lock:
+                        self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
                     _log_event(
                         f"[{self.engine_name}] 429 Rate limit (tentativa {rate_attempts}/6). Aguardando {delay:.1f}s..."
                     )
@@ -1369,7 +1376,7 @@ class OpenAICompatibleTranslator(BaseTranslator):
                 with prog_lock:
                     done_items += len(batch)
                     streamed_items = max(streamed_items, done_items)
-                    cur = done_items
+                    cur = max(done_items, min(total_items, streamed_items))
                 if batch_progress_cb:
                     batch_progress_cb(cur, total_items)
         else:
@@ -1396,7 +1403,7 @@ class OpenAICompatibleTranslator(BaseTranslator):
                     with prog_lock:
                         done_items += len(batches[idx])
                         streamed_items = max(streamed_items, done_items)
-                        cur = done_items
+                        cur = max(done_items, min(total_items, streamed_items))
                     if batch_progress_cb:
                         batch_progress_cb(cur, total_items)
 

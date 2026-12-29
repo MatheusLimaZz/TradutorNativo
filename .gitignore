@@ -13,3 +13,6 @@ glossaries/
 settings.json
 providers.json
 TradutorNativo.spec
+llama_bin/
+models/
+*.gguf
