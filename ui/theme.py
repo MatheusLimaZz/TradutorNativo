@@ -273,6 +273,10 @@ QListWidget, QTableWidget {
     border-radius: 8px;
     gridline-color: #1e2d45;
 }
+QTableWidget::item:selected, QListWidget::item:selected {
+    background-color: #1e3a5f;
+    color: #f8fafc;
+}
 QHeaderView::section {
     background-color: #162238;
     color: #cbd5e1;

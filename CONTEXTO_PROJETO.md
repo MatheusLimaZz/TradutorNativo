@@ -14,7 +14,7 @@
   * `f4a40f4` — Responsividade completa da UI (grade de 2 colunas, `FlowLayout`, `make_combo_responsive()`, escape `&&`, teste automatizado em 720px).
   * `aa2ed61` — v2.1: arquitetura modular (`engine/`, `ui/`), glossário `translate` com concordância de gênero PT-BR no Google, Fila de Livros (Batch Queue), Livros Recentes, Estimador de Tokens/Cache, `QAInspectionDialog`, perfil `gemini_flash_lite`, CLI completa e integração total de MOBI/AZW3.
 * **Testes verificados (v2.2):**
-  * **87/87 testes unitários** passando (`test_pipeline.py`).
+  * **89/89 testes unitários** passando (`test_pipeline.py`).
   * **14/14 pipelines** passando (`smoke_test.py` cobrindo `google`, `ollama`, `lmstudio`, `local_llm`, `openai_compat`, `hybrid` em EPUB e PDF).
   * **Teste real com livro (`Circle of Inevitability - Volume 8`, caps. 1116–1117):** 180 segmentos em 5,58s (`32,3 blocos/s`), **100% conforme no QA (180/180)**, 2/2 watermarks removidas no EPUB final e inspeção visual em `1000x840` e `720x760` (`hscroll_max = 0`).
 * **Melhorias v2.2 (pendentes de commit):**
@@ -27,7 +27,7 @@
   * **Qualidade 1-clique "Melhor Versão" (`epub_processor.py`, `pipeline.py`, `book_analyzer.py`, `ui/workers.py`, `cli.py`):**
     * `strip_pirate_watermarks(text)` em `epub_processor.py` reutilizando `_normalize_homoglyphs` e `_IGNORABLE_WATERMARK_RE` de `engine.cache`: remove watermarks normais, homóglifas (ex.: `… ƒгeeweɓn૦vel.com`, `freewebnovel.cσ๓`) e frases promocionais, removendo parágrafos puros de watermark sem quebrar XML/HTML do EPUB e preservando parágrafos mistos e prosa normal. Controlado por `strip_watermarks: bool = True` em `translate_epub`, `translate_book`, `export_partial`, `PartialExportWorker`, `QARetranslateWorker`, `TranslationWorker` e `--strip-watermarks` / `--no-strip-watermarks` na CLI.
     * `auto_generate_book_glossary()` em `book_analyzer.py` passa termos gerados (LLM e fallback estatístico) por `clean_glossary_entries()` antes de salvar.
-    * **Auto-QA integrado** no `TranslationWorker` (`auto_qa_fix=True`) e `--auto-qa` na CLI: roda `run_qa_batch` nos segmentos `done`, executa a lógica cirúrgica compartilhada com `QARetranslateWorker` (`use_context=False`, lotes `<=10` / `<=4000`, `_qa_feedback_map`, Pass 1 + Pass 2 individual 1-a-1 em LLMs, `fix_glued_punctuation`) e reconstrói o arquivo final via `export_partial(..., strip_watermarks=strip_watermarks)`.
+    * **Auto-QA integrado** no `TranslationWorker` (`auto_qa_fix=True`) e `--auto-qa` na CLI: roda `run_qa_batch` nos segmentos `done` (incluindo segmentos ausentes no `cache.db` / `"Tradução vazia."`), executa a lógica cirúrgica compartilhada com `QARetranslateWorker` (`use_context=False`, lotes `<=10` / `<=4000`, `_qa_feedback_map`, Pass 1 + Pass 2 individual 1-a-1 em LLMs, `fix_glued_punctuation`) e reconstrói o arquivo final via `export_partial(..., strip_watermarks=strip_watermarks)`. Além disso, `_finalize_compact_group` detecta e recupera imediatamente lotes ecoados no idioma original.
     * **QA e cache sem falsos positivos:** `engine/cache.py` unifica `is_ignorable_identical` para `_should_cache()` e `qa.py`; `qa.py` faz checagem case-aware para termos `keep` capitalizados e suprime sub-termos cobertos por termos mais longos.
   * **Interface 1-Clique, Responsividade e Ferramentas (`native_app.py`, `ui/theme.py`, `ui/dialogs.py`):**
     * Barra de Presets 1-Clique (`✨ Melhor Qualidade (IA Nuvem)`, `⚡ Rápido e Grátis (Google)`, `🏠 100% Local (Offline)`, `⚖️ Híbrido (Google + IA)`) + resumo dinâmico em 1 linha (`lbl_preset_summary`).
@@ -75,7 +75,7 @@
 ## 5. Comandos Rápidos de Verificação e Build (PowerShell)
 
 ```powershell
-# Testes unitários (87 testes)
+# Testes unitários (89 testes)
 $env:QT_QPA_PLATFORM="offscreen"; .venv\Scripts\python.exe -m unittest test_pipeline.py -q
 
 # Smoke test ponta a ponta (14 pipelines)

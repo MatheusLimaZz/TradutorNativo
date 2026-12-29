@@ -641,9 +641,9 @@ class TranslationWorker(QThread):
                     cached_map = self.cache.get_many(seg_keys) if seg_keys else {}
                     manual_keys = self.cache.get_manual_keys(seg_keys) if seg_keys else set()
                     qa_segments = [
-                        (s["cache_key"], s["source_text"], cached_map[s["cache_key"]])
+                        (s["cache_key"], s["source_text"], cached_map.get(s["cache_key"]) or "")
                         for s in done_segs
-                        if s.get("cache_key") in cached_map and s.get("cache_key") not in manual_keys
+                        if s.get("cache_key") and s.get("cache_key") not in manual_keys
                     ]
                     if qa_segments:
                         qa_res = run_qa_batch(qa_segments, glossary=getattr(translator, "glossary_obj", None))

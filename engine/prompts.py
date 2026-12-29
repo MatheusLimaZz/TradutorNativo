@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Optional
 
-from engine.cache import _log_event
+from engine.cache import _log_event, is_ignorable_identical
 from glossary import Glossary
 
 _COMPACT_LINE_MARKER_RE = re.compile(r"(?:^|[\r\n])[ \t]*\[\[(\d+)\]\][ \t]*")
@@ -71,7 +71,23 @@ def _finalize_compact_group(
     translate_compact_fn: Callable[[list[str]], list[str]],
     translate_single_fn: Callable[[str], str],
 ) -> list[str]:
-    """Return full ordered translations from compact output, recovering only missing indices when possible."""
+    """Return full ordered translations from compact output, recovering missing or echoed-untranslated items."""
+    if len(group) >= 2 and parsed:
+        non_trivial = [
+            i for i, src in enumerate(group)
+            if len((src or "").strip()) > 20 and not is_ignorable_identical(src)
+        ]
+        echoed = [
+            i for i in non_trivial
+            if i in parsed and parsed[i].strip().lower() == group[i].strip().lower()
+        ]
+        if len(non_trivial) >= 2 and len(echoed) >= max(2, len(non_trivial) // 2):
+            _log_event(
+                f"[{engine_name}] Resposta devolvida no idioma original ({len(echoed)}/{len(group)} itens); recuperando..."
+            )
+            echoed_set = set(echoed)
+            parsed = {k: v for k, v in parsed.items() if k not in echoed_set}
+
     missing = [i for i in range(len(group)) if not parsed.get(i)]
     if not missing:
         return [parsed[i] for i in range(len(group))]

@@ -3412,6 +3412,97 @@ class BookTranslatorTests(unittest.TestCase):
         for prev, nxt in zip(seen_progress, seen_progress[1:]):
             self.assertGreaterEqual(nxt, prev, f"Progress moved backwards: {seen_progress}")
 
+    def test_finalize_compact_group_recovers_echoed_english_batch(self) -> None:
+        """_finalize_compact_group detects when an LLM echoes a batch untranslated and recovers via split/single."""
+        from engine.prompts import _finalize_compact_group
+
+        group = [
+            "Inside an empty house, Angouleme waited quietly for Hidden Blade.",
+            "After losing contact, he switched emergency communication channels.",
+            "Early the previous morning, he wrapped up the Moran Avigny case.",
+            "Finally, Franca emerged from the shadows wearing her dark cloak.",
+        ]
+        # Simulate LLM returning all 4 markers verbatim in English
+        echoed_parsed = {i: txt for i, txt in enumerate(group)}
+        calls: list[list[str]] = []
+
+        def fake_compact(sub: list[str]) -> list[str]:
+            calls.append(list(sub))
+            return [f"PT: {s}" for s in sub]
+
+        res = _finalize_compact_group(
+            engine_name="openai:test",
+            group=group,
+            parsed=echoed_parsed,
+            translate_compact_fn=fake_compact,
+            translate_single_fn=lambda s: f"PT1: {s}",
+        )
+        self.assertEqual(res, [f"PT: {s}" for s in group])
+        self.assertEqual(len(calls), 2, "Should split the echoed batch in half to recover cleanly")
+
+    def test_auto_qa_catches_segments_missing_from_cache(self) -> None:
+        """TranslationWorker(auto_qa_fix=True) must detect and fix segments absent from cache.db (Tradução vazia)."""
+        import native_app
+        from job_store import compute_file_hash
+
+        src_epub = os.path.join(self.tmpdir, "autoqa_missing_src.epub")
+        out_epub = os.path.join(self.tmpdir, "autoqa_missing_out.epub")
+        create_sample_epub(src_epub)
+
+        qa_retranslate_calls: list[list[str]] = []
+
+        class EchoOnceTranslator(MockTranslator):
+            """On first run, skip caching Chapter 2's paragraph so it is absent from cache.db."""
+            def _translate_uncached(self, items, cancel_check=None, batch_progress_cb=None, on_batch_translated=None):
+                out = []
+                for item in items:
+                    if "wise quote" in item and not qa_retranslate_calls:
+                        # Echo untranslated -> _should_cache returns False -> missing from cache!
+                        out.append(item)
+                    else:
+                        out.append(f"Traduzido: {item}")
+                if on_batch_translated:
+                    on_batch_translated(items, out)
+                return out
+
+        def fake_builder(**kw):
+            tr = EchoOnceTranslator(cache=self.cache, target_lang="Português do Brasil")
+            if not kw.get("use_context", True):
+                # Surgical Auto-QA pass uses use_context=False
+                orig_uncached = tr._translate_uncached
+
+                def _spy(items, **kwargs):
+                    qa_retranslate_calls.append(list(items))
+                    return orig_uncached(items, **kwargs)
+
+                tr._translate_uncached = _spy
+            return tr
+
+        settings = {
+            "engine": "google",
+            "source_lang": "auto",
+            "target_lang": "Português do Brasil",
+            "bilingual": False,
+            "mobi_output_format": "epub",
+            "glossary": Glossary(),
+            "chapter_range": None,
+            "skip_non_narrative": False,
+            "editorial_ptbr": False,
+            "use_context": True,
+            "auto_qa_fix": True,
+            "strip_watermarks": True,
+            "book_hash": compute_file_hash(src_epub),
+        }
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        with patch("native_app.build_translator", side_effect=fake_builder):
+            worker = native_app.TranslationWorker(src_epub, out_epub, settings, self.cache)
+            worker.run()
+
+        self.assertGreaterEqual(len(qa_retranslate_calls), 1, "Auto-QA must trigger for cache-missing segments")
+        flattened = [t for batch in qa_retranslate_calls for t in batch]
+        self.assertTrue(any("wise quote" in t for t in flattened))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
