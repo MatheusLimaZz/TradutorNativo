@@ -98,6 +98,7 @@ from ui.theme import (
     DARK_STYLESHEET,
     FlowLayout,
     _NoWheelEventFilter,
+    apply_dark_palette,
     format_duration,
     format_reader_html,
     install_no_wheel_filters,
@@ -230,6 +231,9 @@ class MainWindow(QMainWindow):
         self.resize(1000, 840)
         self.setMinimumSize(680, 560)
         self.setAcceptDrops(True)
+        app_inst = QApplication.instance()
+        if isinstance(app_inst, QApplication):
+            apply_dark_palette(app_inst)
 
         self.cache = TranslationCache()
         self.job_store = JobStore(self.cache.db_path)
@@ -272,6 +276,8 @@ class MainWindow(QMainWindow):
         self._current_reader_chapter: int = 0
         self._current_reader_segments: list[dict] = []
         self._loading_reader: bool = False
+        self._reader_font_size: int = 15
+        self._initializing: bool = True
         self.reader_refresh_timer = QTimer(self)
         self.reader_refresh_timer.setInterval(1000)
         self.reader_refresh_timer.timeout.connect(self._on_reader_timer_tick)
@@ -282,6 +288,10 @@ class MainWindow(QMainWindow):
         self._load_saved_settings()
         self._refresh_recent_books()
         self._on_engine_changed()
+        self._restore_saved_provider()
+        self._initializing = False
+        self._sync_preset_buttons()
+        self._update_preset_summary()
         self.refresh_status()
 
     def _build_ui(self) -> None:
@@ -292,15 +302,15 @@ class MainWindow(QMainWindow):
         container = QWidget()
         container.setObjectName("scrollContent")
         root_layout = QVBoxLayout(container)
-        root_layout.setContentsMargins(18, 16, 18, 22)
-        root_layout.setSpacing(12)
+        root_layout.setContentsMargins(16, 12, 16, 18)
+        root_layout.setSpacing(10)
 
         # Header Card
         header_card = QFrame()
         header_card.setObjectName("headerCard")
         header_row = QHBoxLayout(header_card)
-        header_row.setContentsMargins(16, 12, 16, 12)
-        header_row.setSpacing(14)
+        header_row.setContentsMargins(14, 10, 14, 10)
+        header_row.setSpacing(12)
 
         self.lbl_logo = QLabel()
         self.lbl_logo.setFixedSize(44, 44)
@@ -324,10 +334,10 @@ class MainWindow(QMainWindow):
         title_line.setSpacing(8)
         title_lbl = QLabel("TradutorNativo")
         title_lbl.setObjectName("titleLabel")
-        version_badge = QLabel("v2.1")
-        version_badge.setObjectName("versionBadge")
+        self.version_badge = QLabel("v2.2")
+        self.version_badge.setObjectName("versionBadge")
         title_line.addWidget(title_lbl)
-        title_line.addWidget(version_badge)
+        title_line.addWidget(self.version_badge)
         title_line.addStretch(1)
 
         sub_lbl = QLabel(
@@ -345,10 +355,10 @@ class MainWindow(QMainWindow):
         header_row.addWidget(self.btn_open_out_top)
         root_layout.addWidget(header_card)
 
-        # Status Group (Unified Local AI + Calibre + Cache)
+        # Status Group (Unified Local AI + Calibre + Cache + Collapsible Ollama Pull)
         status_group = QGroupBox("Status do Sistema && IA Local")
         status_layout = QVBoxLayout(status_group)
-        status_layout.setSpacing(10)
+        status_layout.setSpacing(8)
 
         badges_row = FlowLayout(h_spacing=8, v_spacing=8)
         self.lbl_local_ai_badge = QLabel("● IA Local: verificando...")
@@ -366,11 +376,22 @@ class MainWindow(QMainWindow):
         self.btn_refresh.clicked.connect(self.refresh_status)
         self.btn_clear_cache = QPushButton("Limpar Cache")
         self.btn_clear_cache.clicked.connect(self._clear_cache)
+        self.btn_toggle_ollama_pull = QPushButton("⬇ Baixar no Ollama ▸")
+        self.btn_toggle_ollama_pull.setCheckable(True)
+        self.btn_toggle_ollama_pull.setChecked(False)
+        self.btn_toggle_ollama_pull.setProperty("collapsibleToggle", True)
+        self.btn_toggle_ollama_pull.toggled.connect(self._on_toggle_ollama_pull)
         badges_row.addWidget(self.btn_refresh)
         badges_row.addWidget(self.btn_clear_cache)
+        badges_row.addWidget(self.btn_toggle_ollama_pull)
         status_layout.addLayout(badges_row)
 
-        urls_grid = QGridLayout()
+        self.ollama_pull_panel = QFrame()
+        self.ollama_pull_panel.setObjectName("ollamaPullPanel")
+        urls_grid = QGridLayout(self.ollama_pull_panel)
+        urls_grid.setContentsMargins(10, 10, 10, 10)
+        urls_grid.setHorizontalSpacing(8)
+        urls_grid.setVerticalSpacing(6)
         urls_grid.setColumnStretch(1, 1)
         urls_grid.addWidget(QLabel("Baixar no Ollama:"), 0, 0)
         self.pull_combo = QComboBox()
@@ -388,22 +409,28 @@ class MainWindow(QMainWindow):
         self.lbl_pull_status.setStyleSheet("color: #94a3b8; font-size: 12px;")
         self.lbl_pull_status.setWordWrap(True)
         urls_grid.addWidget(self.lbl_pull_status, 1, 0, 1, 4)
-        status_layout.addLayout(urls_grid)
+        self.ollama_pull_panel.hide()
+        status_layout.addWidget(self.ollama_pull_panel)
         root_layout.addWidget(status_group)
 
         # File Selection Group
         file_group = QGroupBox("1. Arquivo do Livro")
         file_layout = QVBoxLayout(file_group)
+        file_layout.setSpacing(8)
         self.drop_zone = DropZoneFrame()
+        self.drop_zone.setMinimumHeight(68)
         dz_layout = QVBoxLayout(self.drop_zone)
-        dz_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dz_layout.setContentsMargins(10, 8, 10, 8)
+        dz_layout.setSpacing(4)
         self.lbl_drop_title = QLabel("Arraste seu livro (.epub, .pdf, .mobi, .azw3) aqui ou clique para escolher")
         self.lbl_drop_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_drop_title.setWordWrap(True)
+        self.lbl_drop_title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.lbl_drop_title.setStyleSheet("font-weight: 600; font-size: 14px; color: #e2e8f0;")
         self.lbl_selected_file = QLabel("Nenhum arquivo selecionado")
         self.lbl_selected_file.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_selected_file.setWordWrap(True)
+        self.lbl_selected_file.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.lbl_selected_file.setStyleSheet("color: #38bdf8; font-weight: 600;")
         dz_layout.addWidget(self.lbl_drop_title)
         dz_layout.addWidget(self.lbl_selected_file)
@@ -471,27 +498,78 @@ class MainWindow(QMainWindow):
 
         root_layout.addWidget(file_group)
 
-        # Translation Settings Group (2-column responsive layout)
-        cfg_group = QGroupBox("2. Configurações de Tradução && Pasta de Destino")
-        cfg_grid = QGridLayout(cfg_group)
-        cfg_grid.setHorizontalSpacing(10)
-        cfg_grid.setVerticalSpacing(10)
-        cfg_grid.setColumnStretch(0, 0)
-        cfg_grid.setColumnStretch(1, 1)
+        # Translation Mode & Quick Start Group
+        cfg_group = QGroupBox("2. Modo Rápido && Tradução")
+        cfg_root = QVBoxLayout(cfg_group)
+        cfg_root.setSpacing(10)
 
-        cfg_grid.addWidget(QLabel("Motor:"), 0, 0)
-        self.engine_combo = QComboBox()
-        make_combo_responsive(self.engine_combo, min_chars=6)
-        self.engine_combo.addItem("Google Translate (Gratuito — 4x Paralelo)", "google")
-        self.engine_combo.addItem("IA em Nuvem (Gemini, Groq, OpenRouter...)", "openai_compat")
-        self.engine_combo.addItem("IA Local (Ollama, LM Studio e servidores /v1)", "local_llm")
-        self.engine_combo.addItem("Híbrido (Google Rápido + Revisão IA)", "hybrid")
-        self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
-        cfg_grid.addWidget(self.engine_combo, 0, 1)
+        # 1-Click Quick Mode Presets
+        presets_row = FlowLayout(h_spacing=8, v_spacing=8)
+        self.preset_group = QButtonGroup(self)
+        self.preset_group.setExclusive(True)
+
+        self.btn_preset_cloud = QPushButton("✨ Melhor Qualidade (IA Nuvem)")
+        self.btn_preset_cloud.setCheckable(True)
+        self.btn_preset_cloud.setProperty("presetCard", True)
+        self.btn_preset_cloud.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_preset_cloud.setToolTip(
+            "Usa IA em Nuvem (Gemini/Groq/OpenRouter) com Editorial PT-BR, Glossário Auto, Sem Watermarks, Auto-QA e Contexto"
+        )
+        self.btn_preset_cloud.clicked.connect(lambda: self._apply_preset("cloud"))
+
+        self.btn_preset_google = QPushButton("⚡ Rápido e Grátis (Google)")
+        self.btn_preset_google.setCheckable(True)
+        self.btn_preset_google.setProperty("presetCard", True)
+        self.btn_preset_google.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_preset_google.setToolTip(
+            "Usa Google 4x Paralelo gratuito com Editorial PT-BR, Glossário Auto e Remoção de Watermarks"
+        )
+        self.btn_preset_google.clicked.connect(lambda: self._apply_preset("google"))
+
+        self.btn_preset_local = QPushButton("🏠 100% Local (Offline)")
+        self.btn_preset_local.setCheckable(True)
+        self.btn_preset_local.setProperty("presetCard", True)
+        self.btn_preset_local.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_preset_local.setToolTip(
+            "Usa IA Local (Ollama / LM Studio) 100% offline com os melhores padrões locais"
+        )
+        self.btn_preset_local.clicked.connect(lambda: self._apply_preset("local"))
+
+        self.btn_preset_hybrid = QPushButton("⚖️ Híbrido (Google + IA)")
+        self.btn_preset_hybrid.setCheckable(True)
+        self.btn_preset_hybrid.setProperty("presetCard", True)
+        self.btn_preset_hybrid.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_preset_hybrid.setToolTip(
+            "Combina tradução rápida do Google com revisão literária por IA"
+        )
+        self.btn_preset_hybrid.clicked.connect(lambda: self._apply_preset("hybrid"))
+
+        for btn in (
+            self.btn_preset_cloud,
+            self.btn_preset_google,
+            self.btn_preset_local,
+            self.btn_preset_hybrid,
+        ):
+            self.preset_group.addButton(btn)
+            presets_row.addWidget(btn)
+        cfg_root.addLayout(presets_row)
+
+        # Smart 1-line summary
+        self.lbl_preset_summary = QLabel("")
+        self.lbl_preset_summary.setObjectName("presetSummaryLabel")
+        self.lbl_preset_summary.setWordWrap(True)
+        cfg_root.addWidget(self.lbl_preset_summary)
+
+        # Essential controls (Provider/Model when relevant + Languages)
+        essential_grid = QGridLayout()
+        essential_grid.setHorizontalSpacing(10)
+        essential_grid.setVerticalSpacing(8)
+        essential_grid.setColumnStretch(0, 0)
+        essential_grid.setColumnStretch(1, 1)
 
         self.lbl_provider = QLabel("Perfil:")
         self.lbl_provider.hide()
-        cfg_grid.addWidget(self.lbl_provider, 1, 0)
+        essential_grid.addWidget(self.lbl_provider, 0, 0)
 
         self.provider_row = QHBoxLayout()
         self.provider_row.setContentsMargins(0, 0, 0, 0)
@@ -505,16 +583,17 @@ class MainWindow(QMainWindow):
         self.provider_widget = QWidget()
         self.provider_widget.setLayout(self.provider_row)
         self.provider_widget.hide()
-        cfg_grid.addWidget(self.provider_widget, 1, 1)
+        essential_grid.addWidget(self.provider_widget, 0, 1)
 
         self.lbl_model = QLabel("Modelo Local:")
         self.lbl_model.hide()
-        cfg_grid.addWidget(self.lbl_model, 2, 0)
+        essential_grid.addWidget(self.lbl_model, 1, 0)
         local_model_row = QHBoxLayout()
         local_model_row.setContentsMargins(0, 0, 0, 0)
         self.model_combo = QComboBox()
         self.model_combo.setEditable(True)
         make_combo_responsive(self.model_combo, min_chars=6)
+        self.model_combo.currentTextChanged.connect(lambda _t: self._update_preset_summary())
         self.btn_refresh_local_models = QPushButton("↻")
         self.btn_refresh_local_models.setToolTip("Atualizar lista de modelos locais disponíveis")
         self.btn_refresh_local_models.setFixedWidth(36)
@@ -524,9 +603,9 @@ class MainWindow(QMainWindow):
         self.local_model_widget = QWidget()
         self.local_model_widget.setLayout(local_model_row)
         self.local_model_widget.hide()
-        cfg_grid.addWidget(self.local_model_widget, 2, 1)
+        essential_grid.addWidget(self.local_model_widget, 1, 1)
 
-        cfg_grid.addWidget(QLabel("Idiomas:"), 3, 0)
+        essential_grid.addWidget(QLabel("Idiomas:"), 2, 0)
         langs_row = QHBoxLayout()
         langs_row.setSpacing(8)
         self.source_combo = QComboBox()
@@ -544,6 +623,7 @@ class MainWindow(QMainWindow):
             ("Russo (Russian)", "Russian"),
         ]:
             self.source_combo.addItem(label, val)
+        self.source_combo.currentIndexChanged.connect(self._on_lang_changed)
 
         self.target_combo = QComboBox()
         make_combo_responsive(self.target_combo, min_chars=6)
@@ -556,36 +636,120 @@ class MainWindow(QMainWindow):
             ("Italiano (Italian)", "Italian"),
         ]:
             self.target_combo.addItem(label, val)
+        self.target_combo.currentIndexChanged.connect(self._on_lang_changed)
 
         langs_row.addWidget(self.source_combo, 1)
         langs_row.addWidget(QLabel("→"))
         langs_row.addWidget(self.target_combo, 1)
-        cfg_grid.addLayout(langs_row, 3, 1)
+        essential_grid.addLayout(langs_row, 2, 1)
+        cfg_root.addLayout(essential_grid)
 
-        cfg_grid.addWidget(QLabel("Saída MOBI/AZW3:"), 4, 0)
+        # Primary Action Row (Always visible above the fold)
+        btn_start_row = FlowLayout(h_spacing=8, v_spacing=8)
+        self.btn_start = QPushButton("🚀 Traduzir Livro")
+        self.btn_start.setObjectName("btnPrimary")
+        self.btn_start.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_start.clicked.connect(self._start_translation)
+        self.btn_preview = QPushButton("Testar 1 Parágrafo (Preview)")
+        self.btn_preview.clicked.connect(self._start_preview)
+        self.btn_estimate = QPushButton("Estimar Tokens / Cache")
+        self.btn_estimate.setToolTip("Calcula blocos já em cache, blocos pendentes e estimativa de tokens/requisições")
+        self.btn_estimate.clicked.connect(self._start_estimate)
+        btn_start_row.addWidget(self.btn_start)
+        btn_start_row.addWidget(self.btn_preview)
+        btn_start_row.addWidget(self.btn_estimate)
+        cfg_root.addLayout(btn_start_row)
+
+        # Collapsible Advanced Options
+        self.btn_toggle_advanced = QPushButton("⚙ Personalizar Opções Avançadas ▸")
+        self.btn_toggle_advanced.setCheckable(True)
+        self.btn_toggle_advanced.setChecked(False)
+        self.btn_toggle_advanced.setProperty("collapsibleToggle", True)
+        self.btn_toggle_advanced.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_toggle_advanced.toggled.connect(self._on_toggle_advanced)
+        cfg_root.addWidget(self.btn_toggle_advanced)
+
+        self.advanced_panel = QFrame()
+        self.advanced_panel.setObjectName("advancedPanel")
+        cfg_grid = QGridLayout(self.advanced_panel)
+        cfg_grid.setContentsMargins(12, 12, 12, 12)
+        cfg_grid.setHorizontalSpacing(10)
+        cfg_grid.setVerticalSpacing(10)
+        cfg_grid.setColumnStretch(0, 0)
+        cfg_grid.setColumnStretch(1, 1)
+
+        cfg_grid.addWidget(QLabel("Motor:"), 0, 0)
+        self.engine_combo = QComboBox()
+        make_combo_responsive(self.engine_combo, min_chars=6)
+        self.engine_combo.addItem("Google Translate (Gratuito — 4x Paralelo)", "google")
+        self.engine_combo.addItem("IA em Nuvem (Gemini, Groq, OpenRouter...)", "openai_compat")
+        self.engine_combo.addItem("IA Local (Ollama, LM Studio e servidores /v1)", "local_llm")
+        self.engine_combo.addItem("Híbrido (Google Rápido + Revisão IA)", "hybrid")
+        self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
+        cfg_grid.addWidget(self.engine_combo, 0, 1)
+
+        self.lbl_mobi = QLabel("Saída MOBI/AZW3:")
+        cfg_grid.addWidget(self.lbl_mobi, 1, 0)
         self.mobi_combo = QComboBox()
         make_combo_responsive(self.mobi_combo, min_chars=6)
         self.mobi_combo.addItem("Manter .mobi (via Calibre)", "mobi")
         self.mobi_combo.addItem("Gerar .epub (estrutura mais fiel)", "epub")
         self.mobi_combo.addItem("Gerar .azw3 (via Calibre)", "azw3")
-        cfg_grid.addWidget(self.mobi_combo, 4, 1)
+        cfg_grid.addWidget(self.mobi_combo, 1, 1)
+        self.lbl_mobi.hide()
+        self.mobi_combo.hide()
 
         opt_row = FlowLayout(h_spacing=14, v_spacing=6)
-        self.bilingual_check = QCheckBox("Modo Bilíngue")
-        self.bilingual_check.setToolTip("Mantém o texto original acima de cada parágrafo traduzido")
         self.editorial_chk = QCheckBox("Editorial PT-BR (travessões)")
+        self.editorial_chk.setChecked(True)
         self.editorial_chk.setToolTip("Converte diálogos entre aspas para travessão e normaliza reticências/espaços")
-        self.editorial_chk.toggled.connect(lambda v: save_settings({"editorial_ptbr": v}))
+        self.editorial_chk.toggled.connect(lambda v: self._on_option_toggled("editorial_ptbr", v))
+
+        self.auto_glossary_chk = QCheckBox("Glossário automático pré-tradução")
+        self.auto_glossary_chk.setChecked(True)
+        self.auto_glossary_chk.setToolTip(
+            "Analisa o livro e cria um glossário consistente automaticamente antes da tradução se o livro ainda não tiver um"
+        )
+        self.auto_glossary_chk.toggled.connect(lambda v: self._on_option_toggled("auto_glossary", v))
+
+        self.chk_skip_non_narrative = QCheckBox("Pular pré/pós-textuais (Capa, Sumário)")
+        self.chk_skip_non_narrative.setToolTip("Pula Capa, Folha de Rosto, Ficha Catalográfica, Copyright e Sumário")
+        self.chk_skip_non_narrative.setChecked(True)
+        self.chk_skip_non_narrative.toggled.connect(self._on_skip_non_narrative_toggled)
+
+        self.strip_watermarks_chk = QCheckBox("Remover watermarks/propagandas")
+        self.strip_watermarks_chk.setChecked(True)
+        self.strip_watermarks_chk.setToolTip(
+            "Remove marcas d'água e propagandas de sites piratas antes e depois da tradução"
+        )
+        self.strip_watermarks_chk.toggled.connect(lambda v: self._on_option_toggled("strip_watermarks", v))
+
+        self.auto_qa_chk = QCheckBox("Auto-QA pós-tradução")
+        self.auto_qa_chk.setChecked(True)
+        self.auto_qa_chk.setToolTip(
+            "Corrige automaticamente problemas detectados pelo QA após finalizar a tradução"
+        )
+        self.auto_qa_chk.toggled.connect(lambda v: self._on_option_toggled("auto_qa_fix", v))
+
         self.context_chk = QCheckBox("Contexto entre lotes (LLMs)")
         self.context_chk.setChecked(True)
-        self.context_chk.toggled.connect(lambda v: save_settings({"use_context": v}))
-        opt_row.addWidget(self.bilingual_check)
+        self.context_chk.toggled.connect(lambda v: self._on_option_toggled("use_context", v))
+
+        self.bilingual_check = QCheckBox("Modo Bilíngue")
+        self.bilingual_check.setToolTip("Mantém o texto original acima de cada parágrafo traduzido")
+        self.bilingual_check.toggled.connect(lambda _v: self._update_preset_summary())
+
         opt_row.addWidget(self.editorial_chk)
+        opt_row.addWidget(self.auto_glossary_chk)
+        opt_row.addWidget(self.chk_skip_non_narrative)
+        opt_row.addWidget(self.strip_watermarks_chk)
+        opt_row.addWidget(self.auto_qa_chk)
         opt_row.addWidget(self.context_chk)
-        cfg_grid.addLayout(opt_row, 5, 0, 1, 2)
+        opt_row.addWidget(self.bilingual_check)
+        cfg_grid.addLayout(opt_row, 2, 0, 1, 2)
 
         self.lbl_glossary = QLabel("Glossário:")
-        cfg_grid.addWidget(self.lbl_glossary, 6, 0, Qt.AlignmentFlag.AlignTop)
+        cfg_grid.addWidget(self.lbl_glossary, 3, 0, Qt.AlignmentFlag.AlignTop)
         gloss_row = QHBoxLayout()
         self.glossary_edit = QPlainTextEdit()
         self.glossary_edit.setMaximumHeight(64)
@@ -597,9 +761,9 @@ class MainWindow(QMainWindow):
         self.btn_manage_glossary.setToolTip("Abrir painel visual de termos, entidades e glossário deste livro")
         self.btn_manage_glossary.clicked.connect(self._open_glossary_dialog)
         gloss_row.addWidget(self.btn_manage_glossary)
-        cfg_grid.addLayout(gloss_row, 6, 1)
+        cfg_grid.addLayout(gloss_row, 3, 1)
 
-        cfg_grid.addWidget(QLabel("Intervalo:"), 7, 0, Qt.AlignmentFlag.AlignTop)
+        cfg_grid.addWidget(QLabel("Intervalo:"), 4, 0, Qt.AlignmentFlag.AlignTop)
         range_col = QVBoxLayout()
         range_col.setSpacing(6)
         range_radios = FlowLayout(h_spacing=12, v_spacing=4)
@@ -638,24 +802,9 @@ class MainWindow(QMainWindow):
         range_combos_row.addWidget(self.lbl_range_to)
         range_combos_row.addWidget(self.combo_range_end, 1)
         range_col.addLayout(range_combos_row)
-        cfg_grid.addLayout(range_col, 7, 1)
+        cfg_grid.addLayout(range_col, 4, 1)
 
-        checks_row6 = FlowLayout(h_spacing=14, v_spacing=6)
-        self.chk_skip_non_narrative = QCheckBox("Pular pré/pós-textuais (Capa, Sumário)")
-        self.chk_skip_non_narrative.setToolTip("Pula Capa, Folha de Rosto, Ficha Catalográfica, Copyright e Sumário")
-        self.chk_skip_non_narrative.setChecked(True)
-        self.chk_skip_non_narrative.toggled.connect(self._on_skip_non_narrative_toggled)
-        self.auto_glossary_chk = QCheckBox("Glossário automático pré-tradução")
-        self.auto_glossary_chk.setChecked(True)
-        self.auto_glossary_chk.setToolTip(
-            "Analisa o livro e cria um glossário consistente automaticamente antes da tradução se o livro ainda não tiver um"
-        )
-        self.auto_glossary_chk.toggled.connect(lambda v: save_settings({"auto_glossary": v}))
-        checks_row6.addWidget(self.chk_skip_non_narrative)
-        checks_row6.addWidget(self.auto_glossary_chk)
-        cfg_grid.addLayout(checks_row6, 8, 0, 1, 2)
-
-        cfg_grid.addWidget(QLabel("Pasta de saída:"), 9, 0)
+        cfg_grid.addWidget(QLabel("Pasta de saída:"), 5, 0)
         out_row = QHBoxLayout()
         self.output_dir_edit = QLineEdit(DEFAULT_OUTPUT_DIR)
         self.output_dir_edit.editingFinished.connect(self._persist_output_dir)
@@ -668,21 +817,10 @@ class MainWindow(QMainWindow):
         out_row.addWidget(self.output_dir_edit, 1)
         out_row.addWidget(self.btn_pick_dir)
         out_row.addWidget(self.btn_open_dir)
-        cfg_grid.addLayout(out_row, 9, 1)
+        cfg_grid.addLayout(out_row, 5, 1)
 
-        btn_start_row = FlowLayout(h_spacing=8, v_spacing=8)
-        self.btn_start = QPushButton("Iniciar Tradução")
-        self.btn_start.setObjectName("btnPrimary")
-        self.btn_start.clicked.connect(self._start_translation)
-        self.btn_preview = QPushButton("Testar 1 Parágrafo (Preview)")
-        self.btn_preview.clicked.connect(self._start_preview)
-        self.btn_estimate = QPushButton("Estimar Tokens / Cache")
-        self.btn_estimate.setToolTip("Calcula blocos já em cache, blocos pendentes e estimativa de tokens/requisições")
-        self.btn_estimate.clicked.connect(self._start_estimate)
-        btn_start_row.addWidget(self.btn_start)
-        btn_start_row.addWidget(self.btn_preview)
-        btn_start_row.addWidget(self.btn_estimate)
-        cfg_grid.addLayout(btn_start_row, 10, 0, 1, 2)
+        self.advanced_panel.hide()
+        cfg_root.addWidget(self.advanced_panel)
 
         root_layout.addWidget(cfg_group)
 
@@ -800,12 +938,38 @@ class MainWindow(QMainWindow):
         top_bar.addWidget(self.reader_mode_combo)
 
         self.btn_refresh_reader = QPushButton("Atualizar Leitor")
+        self.btn_refresh_reader.setProperty("readerTool", True)
         self.btn_refresh_reader.clicked.connect(self._refresh_reader)
         top_bar.addWidget(self.btn_refresh_reader)
 
         self.btn_correct_glossary = QPushButton("Corrigir no Glossário...")
+        self.btn_correct_glossary.setProperty("readerTool", True)
         self.btn_correct_glossary.clicked.connect(self._open_glossary_dialog)
         top_bar.addWidget(self.btn_correct_glossary)
+
+        self.btn_reader_font_dec = QPushButton("A-")
+        self.btn_reader_font_dec.setProperty("readerTool", True)
+        self.btn_reader_font_dec.setToolTip("Diminuir tamanho da fonte no leitor")
+        self.btn_reader_font_dec.clicked.connect(lambda: self._adjust_reader_font(-2))
+        top_bar.addWidget(self.btn_reader_font_dec)
+
+        self.btn_reader_font_inc = QPushButton("A+")
+        self.btn_reader_font_inc.setProperty("readerTool", True)
+        self.btn_reader_font_inc.setToolTip("Aumentar tamanho da fonte no leitor")
+        self.btn_reader_font_inc.clicked.connect(lambda: self._adjust_reader_font(2))
+        top_bar.addWidget(self.btn_reader_font_inc)
+
+        self.btn_reader_prev = QPushButton("← Cap. Anterior")
+        self.btn_reader_prev.setProperty("readerTool", True)
+        self.btn_reader_prev.setEnabled(False)
+        self.btn_reader_prev.clicked.connect(lambda: self._reader_step_chapter(-1))
+        top_bar.addWidget(self.btn_reader_prev)
+
+        self.btn_reader_next = QPushButton("Próximo Cap. →")
+        self.btn_reader_next.setProperty("readerTool", True)
+        self.btn_reader_next.setEnabled(False)
+        self.btn_reader_next.clicked.connect(lambda: self._reader_step_chapter(1))
+        top_bar.addWidget(self.btn_reader_next)
 
         layout.addLayout(top_bar)
 
@@ -939,11 +1103,42 @@ class MainWindow(QMainWindow):
             if chapters:
                 target_row = cur_row if (0 <= cur_row < len(chapters)) else 0
                 self._display_chapter_content(chapters[target_row]["chapter"])
+        self._update_reader_nav_buttons()
 
     def _on_reader_chapter_selected(self, row: int) -> None:
+        self._update_reader_nav_buttons()
         if 0 <= row < len(self._reader_chapters):
             chapter_idx = self._reader_chapters[row]["chapter"]
             self._display_chapter_content(chapter_idx)
+
+    def _adjust_reader_font(self, delta: int) -> None:
+        self._reader_font_size = max(11, min(28, self._reader_font_size + delta))
+        self.reader_browser.setStyleSheet(
+            f"font-size: {self._reader_font_size}px; line-height: 1.65; padding: 16px; "
+            "background-color: #0f172a; color: #e2e8f0; border: none;"
+        )
+        if self._current_reader_job_id is not None and self._reader_chapters:
+            self._display_chapter_content(self._current_reader_chapter)
+
+    def _reader_step_chapter(self, step: int) -> None:
+        count = self.reader_chapter_list.count()
+        if count <= 0:
+            return
+        cur = self.reader_chapter_list.currentRow()
+        if cur < 0:
+            target = 0
+        else:
+            target = max(0, min(count - 1, cur + step))
+        if target != cur:
+            self.reader_chapter_list.setCurrentRow(target)
+
+    def _update_reader_nav_buttons(self) -> None:
+        if not hasattr(self, "btn_reader_prev"):
+            return
+        count = self.reader_chapter_list.count()
+        cur = self.reader_chapter_list.currentRow()
+        self.btn_reader_prev.setEnabled(count > 1 and cur > 0)
+        self.btn_reader_next.setEnabled(count > 1 and 0 <= cur < count - 1)
 
     def _display_chapter_content(self, chapter_idx: int) -> None:
         if not self._current_reader_job_id:
@@ -958,17 +1153,7 @@ class MainWindow(QMainWindow):
 
         keys = [s["cache_key"] for s in segments]
         cached_translations = self.cache.get_many(keys)
-
-        manual_keys = set()
-        with self.cache._lock:
-            for i in range(0, len(keys), 900):
-                chk = keys[i : i + 900]
-                ph = ",".join("?" for _ in chk)
-                cur = self.cache._conn.execute(
-                    f"SELECT cache_key FROM translations WHERE cache_key IN ({ph}) AND manual = 1", chk
-                )
-                for r in cur.fetchall():
-                    manual_keys.add(r[0])
+        manual_keys = self.cache.get_manual_keys(keys)
 
         mode = self.reader_mode_combo.currentData()
         if mode == "reading":
@@ -976,7 +1161,9 @@ class MainWindow(QMainWindow):
             for s in segments:
                 tr = cached_translations.get(s["cache_key"])
                 text_html = format_reader_html(tr if tr else s["source_text"], is_untranslated=not bool(tr))
-                html_parts.append(f"<p style='margin-bottom: 16px; font-size: 15px;'>{text_html}</p>")
+                html_parts.append(
+                    f"<p style='margin-bottom: 16px; font-size: {self._reader_font_size}px;'>{text_html}</p>"
+                )
             self.reader_browser.setHtml("".join(html_parts))
         else:
             self._loading_reader = True
@@ -1103,6 +1290,7 @@ class MainWindow(QMainWindow):
             mobi_output_format=mobi_fmt,
             chapter_range=self._selected_chapter_range(),
             skip_non_narrative=self.chk_skip_non_narrative.isChecked(),
+            strip_watermarks=self.strip_watermarks_chk.isChecked(),
         )
 
         def _on_ok(res_path: str) -> None:
@@ -1131,13 +1319,160 @@ class MainWindow(QMainWindow):
     def dropEvent(self, event: QDropEvent) -> None:
         self.drop_zone.dropEvent(event)
 
+    def _on_toggle_ollama_pull(self, checked: bool) -> None:
+        self.ollama_pull_panel.setVisible(checked)
+        self.btn_toggle_ollama_pull.setText(
+            "⬇ Baixar no Ollama ▾" if checked else "⬇ Baixar no Ollama ▸"
+        )
+
+    def _on_toggle_advanced(self, checked: bool) -> None:
+        self.advanced_panel.setVisible(checked)
+        self.btn_toggle_advanced.setText(
+            "⚙ Personalizar Opções Avançadas ▾"
+            if checked
+            else "⚙ Personalizar Opções Avançadas ▸"
+        )
+
+    def _on_option_toggled(self, key: str, value: bool) -> None:
+        if not self._initializing:
+            save_settings({key: value})
+        self._update_preset_summary()
+
+    def _on_lang_changed(self) -> None:
+        if not self._initializing:
+            save_settings({
+                "source_lang": self.source_combo.currentData(),
+                "target_lang": self.target_combo.currentData(),
+            })
+        self._update_preset_summary()
+
+    def _apply_preset(self, preset_name: str) -> None:
+        engine_map = {
+            "cloud": "openai_compat",
+            "google": "google",
+            "local": "local_llm",
+            "hybrid": "hybrid",
+        }
+        target_engine = engine_map.get(preset_name, "google")
+        idx = self.engine_combo.findData(target_engine)
+        if idx >= 0:
+            self.engine_combo.setCurrentIndex(idx)
+
+        self.editorial_chk.setChecked(True)
+        self.auto_glossary_chk.setChecked(True)
+        self.chk_skip_non_narrative.setChecked(True)
+        self.strip_watermarks_chk.setChecked(True)
+
+        if preset_name in ("cloud", "local", "hybrid"):
+            self.auto_qa_chk.setChecked(True)
+            self.context_chk.setChecked(True)
+
+        if not self._initializing:
+            prof = self.provider_combo.currentData()
+            save_settings({
+                "engine": target_engine,
+                "provider_id": prof.id if isinstance(prof, ProviderProfile) else "",
+                "editorial_ptbr": self.editorial_chk.isChecked(),
+                "auto_glossary": self.auto_glossary_chk.isChecked(),
+                "skip_non_narrative": self.chk_skip_non_narrative.isChecked(),
+                "strip_watermarks": self.strip_watermarks_chk.isChecked(),
+                "auto_qa_fix": self.auto_qa_chk.isChecked(),
+                "use_context": self.context_chk.isChecked(),
+            })
+        self._sync_preset_buttons()
+        self._update_preset_summary()
+
+    def _sync_preset_buttons(self) -> None:
+        if not hasattr(self, "preset_group"):
+            return
+        eng = self.engine_combo.currentData()
+        mapping = {
+            "openai_compat": self.btn_preset_cloud,
+            "google": self.btn_preset_google,
+            "local_llm": self.btn_preset_local,
+            "hybrid": self.btn_preset_hybrid,
+        }
+        target_btn = mapping.get(eng)
+        if target_btn is not None:
+            target_btn.blockSignals(True)
+            try:
+                target_btn.setChecked(True)
+            finally:
+                target_btn.blockSignals(False)
+
+    def _update_preset_summary(self) -> None:
+        if not hasattr(self, "lbl_preset_summary"):
+            return
+        eng = self.engine_combo.currentData()
+        prof = self.provider_combo.currentData()
+        if eng == "google":
+            engine_label = "Google 4x Paralelo"
+        elif eng == "openai_compat":
+            engine_label = prof.name if isinstance(prof, ProviderProfile) else "IA em Nuvem"
+        elif eng == "local_llm":
+            model_txt = self.model_combo.currentText().strip()
+            prof_name = prof.name if isinstance(prof, ProviderProfile) else "IA Local"
+            engine_label = f"{prof_name} ({model_txt})" if model_txt else prof_name
+        elif eng == "hybrid":
+            prof_name = prof.name if isinstance(prof, ProviderProfile) else "IA"
+            engine_label = f"Híbrido (Google + {prof_name})"
+        else:
+            engine_label = str(eng or "Google")
+
+        badges: list[str] = [engine_label]
+        if self.editorial_chk.isChecked():
+            badges.append("Editorial PT-BR")
+        if self.auto_glossary_chk.isChecked():
+            badges.append("Glossário Auto")
+        if self.strip_watermarks_chk.isChecked():
+            badges.append("Sem Watermarks")
+        if self.auto_qa_chk.isChecked():
+            badges.append("Auto-QA")
+        if eng in ("openai_compat", "local_llm", "hybrid") and self.context_chk.isChecked():
+            badges.append("Contexto")
+        if self.bilingual_check.isChecked():
+            badges.append("Bilíngue")
+
+        self.lbl_preset_summary.setText("Melhor versão ativa: " + " • ".join(badges))
+
     def _load_saved_settings(self) -> None:
         cfg = load_settings()
+        self._saved_provider_id: str = str(cfg.get("provider_id") or "")
         self.output_dir_edit.setText(cfg.get("output_dir") or DEFAULT_OUTPUT_DIR)
-        self.editorial_chk.setChecked(bool(cfg.get("editorial_ptbr", False)))
+        self.editorial_chk.setChecked(bool(cfg.get("editorial_ptbr", True)))
         self.context_chk.setChecked(bool(cfg.get("use_context", True)))
         self.chk_skip_non_narrative.setChecked(bool(cfg.get("skip_non_narrative", True)))
         self.auto_glossary_chk.setChecked(bool(cfg.get("auto_glossary", True)))
+        self.strip_watermarks_chk.setChecked(bool(cfg.get("strip_watermarks", True)))
+        self.auto_qa_chk.setChecked(bool(cfg.get("auto_qa_fix", True)))
+
+        saved_src = cfg.get("source_lang")
+        if saved_src:
+            idx = self.source_combo.findData(saved_src)
+            if idx >= 0:
+                self.source_combo.setCurrentIndex(idx)
+
+        saved_tgt = cfg.get("target_lang")
+        if saved_tgt:
+            idx = self.target_combo.findData(saved_tgt)
+            if idx >= 0:
+                self.target_combo.setCurrentIndex(idx)
+
+        saved_eng = cfg.get("engine")
+        if saved_eng:
+            idx = self.engine_combo.findData(saved_eng)
+            if idx >= 0:
+                self.engine_combo.setCurrentIndex(idx)
+
+    def _restore_saved_provider(self) -> None:
+        saved_pid = getattr(self, "_saved_provider_id", "")
+        if not saved_pid:
+            return
+        for idx in range(self.provider_combo.count()):
+            p = self.provider_combo.itemData(idx)
+            if isinstance(p, ProviderProfile) and p.id == saved_pid:
+                self.provider_combo.setCurrentIndex(idx)
+                break
 
     def _persist_output_dir(self) -> str:
         raw = self.output_dir_edit.text().strip() or DEFAULT_OUTPUT_DIR
@@ -1183,8 +1518,10 @@ class MainWindow(QMainWindow):
         self.combo_range_end.setEnabled(checked)
 
     def _on_skip_non_narrative_toggled(self, checked: bool) -> None:
-        save_settings({"skip_non_narrative": checked})
+        if not self._initializing:
+            save_settings({"skip_non_narrative": checked})
         self._populate_range_combos()
+        self._update_preset_summary()
 
     def _selected_chapter_range(self) -> Optional[tuple[int, int]]:
         if not self.radio_range_book.isChecked() or self.combo_range_start.count() == 0:
@@ -1229,6 +1566,9 @@ class MainWindow(QMainWindow):
         self.lbl_selected_file.setText(
             f"Selecionado: {os.path.basename(self.selected_input_path)} ({mb:.2f} MB)"
         )
+        is_mobi_file = os.path.splitext(self.selected_input_path)[1].lower() in (".mobi", ".azw3")
+        self.lbl_mobi.setVisible(is_mobi_file)
+        self.mobi_combo.setVisible(is_mobi_file)
         self.btn_open_book.hide()
         self.btn_send_calibre.hide()
         warn, reason = is_likely_already_translated(self.selected_input_path)
@@ -1374,6 +1714,11 @@ class MainWindow(QMainWindow):
     def _on_provider_changed(self) -> None:
         if self.engine_combo.currentData() == "local_llm":
             self._populate_model_combo()
+        if not self._initializing:
+            prof = self.provider_combo.currentData()
+            if isinstance(prof, ProviderProfile):
+                save_settings({"provider_id": prof.id})
+        self._update_preset_summary()
 
     def _on_engine_changed(self) -> None:
         eng = self.engine_combo.currentData()
@@ -1399,6 +1744,15 @@ class MainWindow(QMainWindow):
 
         if is_profile_engine:
             self._refresh_provider_combo()
+
+        if not self._initializing:
+            prof = self.provider_combo.currentData()
+            save_settings({
+                "engine": eng,
+                "provider_id": prof.id if isinstance(prof, ProviderProfile) else "",
+            })
+        self._sync_preset_buttons()
+        self._update_preset_summary()
 
     def _effective_provider_profile(self, engine: str) -> Optional[ProviderProfile]:
         if engine not in ("openai_compat", "local_llm", "hybrid"):
@@ -1872,6 +2226,8 @@ class MainWindow(QMainWindow):
                 "editorial_ptbr": self.editorial_chk.isChecked(),
                 "use_context": self.context_chk.isChecked(),
                 "skip_non_narrative": skip_non_narrative,
+                "strip_watermarks": self.strip_watermarks_chk.isChecked(),
+                "auto_qa_fix": self.auto_qa_chk.isChecked(),
                 "source_lang": self.source_combo.currentData(),
                 "target_lang": self.target_combo.currentData(),
                 "mobi_output_format": mobi_fmt,
@@ -1998,7 +2354,12 @@ class MainWindow(QMainWindow):
                 if segments:
                     keys = [s["cache_key"] for s in segments]
                     cached = self.cache.get_many(keys)
-                    seg_tuples = [(s["cache_key"], s["source_text"], cached.get(s["cache_key"]) or "") for s in segments]
+                    manual_keys = self.cache.get_manual_keys(keys)
+                    seg_tuples = [
+                        (s["cache_key"], s["source_text"], cached.get(s["cache_key"]) or "")
+                        for s in segments
+                        if s["cache_key"] not in manual_keys
+                    ]
                     qa_res = run_qa_batch(seg_tuples, glossary=getattr(self, "_active_glossary", None))
                     if qa_res["total_problematic"] > 0:
                         chapter_by_key = {s["cache_key"]: s["chapter"] for s in segments}
@@ -2076,6 +2437,8 @@ class MainWindow(QMainWindow):
             "editorial_ptbr": self.editorial_chk.isChecked(),
             "use_context": self.context_chk.isChecked(),
             "skip_non_narrative": self.chk_skip_non_narrative.isChecked(),
+            "strip_watermarks": self.strip_watermarks_chk.isChecked(),
+            "auto_qa_fix": self.auto_qa_chk.isChecked(),
             "source_lang": self.source_combo.currentData(),
             "target_lang": self.target_combo.currentData(),
             "mobi_output_format": self.mobi_combo.currentData(),
@@ -2212,6 +2575,7 @@ class MainWindow(QMainWindow):
 def main() -> int:
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    apply_dark_palette(app)
     app.setStyleSheet(DARK_STYLESHEET)
     icon_path = get_asset_path("app_icon.ico")
     if os.path.exists(icon_path):

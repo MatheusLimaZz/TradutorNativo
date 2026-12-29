@@ -8,6 +8,7 @@ import posixpath
 import re
 import shutil
 import tempfile
+import unicodedata
 import urllib.parse
 import zipfile
 from typing import Any, Callable, Optional
@@ -15,6 +16,7 @@ from typing import Any, Callable, Optional
 from bs4 import BeautifulSoup, NavigableString, Tag
 
 from chapter_runner import Unit, is_unit_included, run_units
+from engine.cache import _IGNORABLE_WATERMARK_RE, _normalize_homoglyphs
 from job_store import JobStore, compute_file_hash
 from section_classifier import (
     classify_epub_section,
@@ -133,6 +135,172 @@ BCP47_MAP = {
 def _target_lang_bcp47(target_lang: str) -> str:
     key = (target_lang or "pt-BR").strip().lower()
     return BCP47_MAP.get(key, target_lang.strip() or "pt-BR")
+
+
+_WM_BRAND_STRICT = r"(?:freewe[bɓ]novel|novelfull|readlightnovel|wuxiaworld)"
+_WM_BRAND_ALL = _IGNORABLE_WATERMARK_RE.pattern
+_WM_DOMAIN_STRICT = (
+    rf"(?:https?://)?(?:www\.)?(?:[a-z0-9-]+\.)*{_WM_BRAND_STRICT}"
+    r"(?:\s*\.\s*[a-z]{2,6})?(?:/[^\s<>)\]]*)?"
+)
+_WM_DOMAIN_ANY_SITE = (
+    rf"(?:https?://)?(?:www\.)?(?:[a-z0-9-]+\.)*{_WM_BRAND_ALL}"
+    r"\s*\.\s*[a-z]{2,6}(?:/[^\s<>)\]]*)?"
+)
+_WM_GENERIC_DOMAIN = (
+    r"(?:https?://)?(?:www\.)?[a-z0-9-]{2,}(?:\.[a-z0-9-]+)*"
+    r"\s*\.\s*(?:com|net|org|io|co|me|cc|xyz|site|online|info|app|top|club|vip|live|fun|pro|tv|ws|gg)"
+    r"(?:/[^\s<>)\]]*)?"
+)
+_WM_TARGET = rf"(?:{_WM_DOMAIN_ANY_SITE}|{_WM_DOMAIN_STRICT}|{_WM_GENERIC_DOMAIN}|webnovel)"
+
+_WM_PHRASE_RE = re.compile(
+    rf"[\(\[\{{]?\s*(?:"
+    rf"follow\s+(?:current|the\s+latest|more|new)\s+novels?\s+(?:on|at|in)\s+{_WM_TARGET}(?:\s+for\s+[^.!?\n<>]{{1,60}})?"
+    rf"|read\s+(?:the\s+)?(?:latest|more|newest|full|free)\s+(?:chapters?|novels?|stories)\s+(?:at|on|in|from)\s+{_WM_TARGET}(?:\s+for\s+[^.!?\n<>]{{1,60}})?"
+    rf"|(?:new\s+)?(?:novel\s+)?chapters?\s+(?:are|is)\s+(?:published|posted|updated|hosted)\s+(?:on|at|in)\s+{_WM_TARGET}"
+    rf"|(?:the\s+)?source\s+of\s+this\s+(?:content|chapter|novel|text)\s+is\s+{_WM_TARGET}"
+    rf"|(?:updated|taken|stolen|copied)\s+from\s+{_WM_TARGET}"
+    rf"|visit\s+(?:us\s+at\s+)?{_WM_TARGET}(?:\s+for\s+[^.!?\n<>]{{1,80}})?"
+    rf"|find\s+authorized\s+novels?\s+(?:in|on|at)\s+{_WM_TARGET}(?:[^.!?\n<>]{{0,80}})?"
+    rf"|this\s+chapter\s+is\s+(?:hosted|uploaded|updated)\s+(?:on|at|by)\s+{_WM_TARGET}"
+    rf"|(?:acompanhe|siga)\s+(?:os\s+)?(?:romances?|novels?|livros?)\s+(?:atuais|mais\s+recentes?)\s+(?:em|no|na)\s+{_WM_TARGET}(?:\s+para\s+[^.!?\n<>]{{1,60}})?"
+    rf"|leia\s+(?:os\s+)?(?:capitulos?|romances?)\s+(?:mais\s+recentes?|novos?|completos?)\s+(?:em|no|na)\s+{_WM_TARGET}(?:\s+para\s+[^.!?\n<>]{{1,60}})?"
+    rf"|(?:novos?\s+)?capitulos?\s+(?:sao|foram)\s+(?:publicados?|atualizados?|postados?)\s+(?:em|no|na)\s+{_WM_TARGET}"
+    rf"|(?:a\s+)?fonte\s+deste\s+(?:conteudo|capitulo|texto)\s+e\s+{_WM_TARGET}"
+    rf"|atualizado\s+(?:de|em|por)\s+{_WM_TARGET}"
+    rf"|visite\s+{_WM_TARGET}(?:\s+para\s+[^.!?\n<>]{{1,80}})?"
+    rf"|(?:\bsource\s*:\s*)?{_WM_DOMAIN_ANY_SITE}"
+    rf"|(?:\bsource\s*:\s*)?{_WM_DOMAIN_STRICT}"
+    rf")\s*[\)\]\}}]?[.!?]*",
+    re.IGNORECASE,
+)
+
+_WM_STRICT_SITE_RE = re.compile(
+    rf"(?:{_WM_DOMAIN_ANY_SITE}|{_WM_DOMAIN_STRICT})",
+    re.IGNORECASE,
+)
+
+_WM_PROMO_CUE_RE = re.compile(
+    r"\b(?:follow|read|visit|updated|source|chapters?|novels?|support|website|site|hosted|uploaded|authorized|"
+    r"leia|visite|acompanhe|siga|fonte|atualizado|capitulos?|romances?|apoie|hospedado)\b",
+    re.IGNORECASE,
+)
+
+_WM_INLINE_TAG_RE = re.compile(r"</?t\d+>|<br\d*\s*/?>", re.IGNORECASE)
+_WM_EMPTY_TAG_RE = re.compile(r"<t(\d+)>\s*</t\1>", re.IGNORECASE)
+_WM_EDGE_BR_RE = re.compile(r"^(?:\s*<br\d*\s*/?>\s*)+|(?:\s*<br\d*\s*/?>\s*)+$", re.IGNORECASE)
+
+
+def _normalize_with_orig_map(text: str) -> tuple[str, list[int]]:
+    norm_chars: list[str] = []
+    orig_indices: list[int] = []
+    for idx, ch in enumerate(text):
+        nch = _normalize_homoglyphs(ch)
+        for c in nch:
+            norm_chars.append(c)
+            orig_indices.append(idx)
+    return "".join(norm_chars), orig_indices
+
+
+def _strip_watermarks_single_pass(text: str) -> tuple[str, bool]:
+    norm_text, orig_indices = _normalize_with_orig_map(text)
+    if not norm_text:
+        return text, False
+
+    has_brand = bool(_IGNORABLE_WATERMARK_RE.search(norm_text))
+    has_spoof = any(0x1D400 <= ord(ch) <= 0x1D7FF for ch in text)
+    if not has_brand and not has_spoof and not _WM_PHRASE_RE.search(norm_text):
+        return text, False
+
+    spans: list[tuple[int, int]] = []
+
+    # 1. Remove full promo sentences containing a strict pirate site (e.g., "Please support us on novelfull.")
+    if _WM_STRICT_SITE_RE.search(norm_text):
+        sent_start = 0
+        for m in re.finditer(r"(?:[.!?]+\s+|\n+|<br\d*\s*/?>)", norm_text, re.IGNORECASE):
+            seg = norm_text[sent_start : m.end()]
+            if _WM_STRICT_SITE_RE.search(seg) and _WM_PROMO_CUE_RE.search(seg):
+                spans.append((sent_start, m.end()))
+            sent_start = m.end()
+        tail = norm_text[sent_start:]
+        if tail and _WM_STRICT_SITE_RE.search(tail) and _WM_PROMO_CUE_RE.search(tail):
+            spans.append((sent_start, len(norm_text)))
+
+    # 2. Remove explicit watermark phrases and standalone/bracketed pirate domains
+    for m in _WM_PHRASE_RE.finditer(norm_text):
+        spans.append((m.start(), m.end()))
+
+    if not spans:
+        return text, False
+
+    # Merge overlapping spans in normalized coordinates and map back to original string indices
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for s, e in spans:
+        if s >= e:
+            continue
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+
+    orig_spans: list[tuple[int, int]] = []
+    for ns, ne in merged:
+        os_idx = orig_indices[ns]
+        oe_idx = orig_indices[ne - 1] + 1
+        while oe_idx < len(text) and unicodedata.combining(text[oe_idx]):
+            oe_idx += 1
+        if orig_spans and os_idx <= orig_spans[-1][1]:
+            orig_spans[-1] = (orig_spans[-1][0], max(orig_spans[-1][1], oe_idx))
+        else:
+            orig_spans.append((os_idx, oe_idx))
+
+    parts: list[str] = []
+    pos = 0
+    for os_idx, oe_idx in orig_spans:
+        if os_idx > pos:
+            parts.append(text[pos:os_idx])
+        pos = oe_idx
+    if pos < len(text):
+        parts.append(text[pos:])
+
+    cleaned = "".join(parts)
+    # Remove empty inline tag wrappers left behind by stripped watermarks
+    prev = None
+    while prev != cleaned:
+        prev = cleaned
+        cleaned = _WM_EMPTY_TAG_RE.sub("", cleaned)
+    cleaned = _WM_EDGE_BR_RE.sub("", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    return cleaned, True
+
+
+def strip_pirate_watermarks(text: str) -> str:
+    """Remove webnovel pirate-site watermarks (normal, homoglyph, or boilerplate phrases).
+
+    Returns an empty string if the entire paragraph is a watermark, or preserves the
+    surrounding literary paragraph intact when a watermark is appended to it.
+    """
+    if not text or not text.strip():
+        return text
+
+    # Check if the whole paragraph (ignoring inline <tN>/<brN/> placeholders) is purely a watermark
+    if _WM_INLINE_TAG_RE.search(text):
+        plain = re.sub(r"\s+", " ", _WM_INLINE_TAG_RE.sub(" ", text)).strip()
+        plain_cleaned, plain_changed = _strip_watermarks_single_pass(plain)
+        if plain_changed and not re.sub(r"[\s\(\)\[\]\{\}\-–—|:;,.!?…·•~*]+", "", plain_cleaned):
+            return ""
+
+    cleaned, changed = _strip_watermarks_single_pass(text)
+    if not changed:
+        return text
+
+    visible = _WM_INLINE_TAG_RE.sub("", cleaned).strip()
+    if not visible or not re.sub(r"[\s\(\)\[\]\{\}\-–—|:;,.!?…·•~*]+", "", visible):
+        return ""
+    return cleaned
 
 
 def protect_inline_tags(element: Tag) -> tuple[str, dict[int, tuple[str, dict]]]:
@@ -724,6 +892,7 @@ def translate_epub(
     skip_non_narrative: bool = False,
     book_hash_override: Optional[str] = None,
     original_input_path: Optional[str] = None,
+    strip_watermarks: bool = True,
 ) -> str:
     """Translate an EPUB file while preserving structure, styles, images, and TOC."""
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
@@ -947,6 +1116,14 @@ def translate_epub(
                 continue
             translated_slice = translated_units[rec["chapter_index"]]
             for blk, tmap, trans_txt in zip(rec["active_blocks"], rec["tag_maps"], translated_slice):
+                if strip_watermarks:
+                    trans_txt = strip_pirate_watermarks(trans_txt)
+                    if not trans_txt.strip():
+                        if (blk.name or "").lower() in {"td", "th"}:
+                            blk.clear()
+                        else:
+                            blk.decompose()
+                        continue
                 if bilingual:
                     if (blk.name or "").lower() in {"li", "td", "th", "dt", "dd", "caption"}:
                         orig_copy = copy.copy(blk)

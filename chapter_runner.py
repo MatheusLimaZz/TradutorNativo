@@ -73,6 +73,7 @@ def run_units(
 
     # 2. Separate active units from skipped units based on chapter_range and semantic role
     included_units: list[Unit] = []
+    skipped_updates: list[tuple[int, str, Optional[int]]] = []
     for u in units:
         if cancel_check and cancel_check():
             raise TranslationCancelled("Tradução cancelada pelo usuário.")
@@ -83,7 +84,9 @@ def run_units(
             # Skipped units retain their original source texts
             unit_results[u.index] = list(u.texts)
             if job_store and job_id:
-                job_store.set_chapter_status(job_id, u.index, "skipped", 0)
+                skipped_updates.append((u.index, "skipped", 0))
+    if job_store and job_id and skipped_updates:
+        job_store.set_chapters_status_batch(job_id, skipped_updates)
 
     # 3. Form groups of consecutive units up to translator.preferred_group_size
     preferred = getattr(translator, "preferred_group_size", 1)
@@ -114,10 +117,12 @@ def run_units(
         if cancel_check and cancel_check():
             raise TranslationCancelled("Tradução cancelada pelo usuário.")
 
-        # Mark chapters as translating
+        # Mark chapters as translating in a single transaction
         if job_store and job_id:
-            for u in group:
-                job_store.set_chapter_status(job_id, u.index, "translating")
+            job_store.set_chapters_status_batch(
+                job_id,
+                [(u.index, "translating", None) for u in group],
+            )
 
         group_texts: list[str] = []
         slice_map: list[tuple[Unit, int, int]] = []
@@ -142,13 +147,17 @@ def run_units(
             progress_cb=_sub_progress if progress_cb else None,
         )
 
+        done_updates: list[tuple[int, str, Optional[int]]] = []
         for u, st, en in slice_map:
             trans_slice = translated[st:en]
             unit_results[u.index] = trans_slice
             done_segments_all += len(trans_slice)
             if job_store and job_id:
-                job_store.set_chapter_status(job_id, u.index, "done", len(trans_slice))
-            if chapter_done_cb:
+                done_updates.append((u.index, "done", len(trans_slice)))
+        if job_store and job_id and done_updates:
+            job_store.set_chapters_status_batch(job_id, done_updates)
+        if chapter_done_cb:
+            for u, _st, _en in slice_map:
                 chapter_done_cb(u.index)
 
     # Fill any remaining None with empty or original

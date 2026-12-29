@@ -7,6 +7,9 @@ __pycache__/
 *.db-wal
 *.db-shm
 translator.log
+translator.log.*
 outputs/
+glossaries/
 settings.json
 providers.json
+TradutorNativo.spec

@@ -747,6 +747,7 @@ class QAInspectionDialog(QDialog):
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
+        layout.setSpacing(10)
 
         info = QLabel(
             "Revise os trechos sinalizados pelo QA. Você pode <b>editar a tradução diretamente</b> na tabela "
@@ -755,6 +756,32 @@ class QAInspectionDialog(QDialog):
         info.setWordWrap(True)
         info.setStyleSheet("color: #cbd5e1;")
         layout.addWidget(info)
+
+        # Summary by issue type
+        self.lbl_issue_summary = QLabel("")
+        self.lbl_issue_summary.setObjectName("qaSummaryLabel")
+        self.lbl_issue_summary.setWordWrap(True)
+        layout.addWidget(self.lbl_issue_summary)
+
+        # Quick filter & search row
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
+        filter_row.addWidget(QLabel("Filtrar:"))
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText("Buscar por capítulo, problema, original ou tradução...")
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.textChanged.connect(self._apply_filter)
+        filter_row.addWidget(self.filter_edit, 1)
+
+        self.issue_filter_combo = QComboBox()
+        self.issue_filter_combo.addItem("Todos os tipos", "")
+        self.issue_filter_combo.currentIndexChanged.connect(self._apply_filter)
+        filter_row.addWidget(self.issue_filter_combo)
+
+        self.lbl_filter_count = QLabel("")
+        self.lbl_filter_count.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        filter_row.addWidget(self.lbl_filter_count)
+        layout.addLayout(filter_row)
 
         self.table = QTableWidget()
         self.table.setColumnCount(5)
@@ -780,8 +807,15 @@ class QAInspectionDialog(QDialog):
         btn_all.clicked.connect(lambda: self._set_all_checked(True))
         btn_none = QPushButton("Desmarcar Todos")
         btn_none.clicked.connect(lambda: self._set_all_checked(False))
+        self.btn_approve_selected = QPushButton("✓ Aprovar / Ignorar")
+        self.btn_approve_selected.setObjectName("btnInfo")
+        self.btn_approve_selected.setToolTip(
+            "Marca os trechos selecionados como aprovados manualmente (manual=1) para não reaparecerem no QA"
+        )
+        self.btn_approve_selected.clicked.connect(self._approve_selected)
         btn_row.addWidget(btn_all)
         btn_row.addWidget(btn_none)
+        btn_row.addWidget(self.btn_approve_selected)
         btn_row.addStretch(1)
 
         self.btn_retranslate = QPushButton("Retraduzir Selecionados")
@@ -792,10 +826,20 @@ class QAInspectionDialog(QDialog):
         btn_row.addWidget(self.btn_retranslate)
         btn_row.addWidget(btn_close)
         layout.addLayout(btn_row)
+        install_no_wheel_filters(self)
+
+    @staticmethod
+    def _issue_category(issue_text: str) -> str:
+        raw = (issue_text or "").strip()
+        if not raw:
+            return "Outro"
+        head = raw.split(":", 1)[0].strip().rstrip(".")
+        return head or "Outro"
 
     def _populate(self) -> None:
         self._loading = True
         try:
+            category_counts: dict[str, int] = {}
             self.table.setRowCount(len(self.problematic_segments))
             for r, seg in enumerate(self.problematic_segments):
                 chk_item = QTableWidgetItem()
@@ -811,7 +855,11 @@ class QAInspectionDialog(QDialog):
                 ch_item = QTableWidgetItem(ch_lbl)
                 ch_item.setFlags(ch_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
 
-                iss_item = QTableWidgetItem("; ".join(seg.get("issues") or []))
+                issues = list(seg.get("issues") or [])
+                for iss in issues:
+                    cat = self._issue_category(iss)
+                    category_counts[cat] = category_counts.get(cat, 0) + 1
+                iss_item = QTableWidgetItem("; ".join(issues))
                 iss_item.setFlags(iss_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 iss_item.setForeground(QColor("#fbbf24"))
 
@@ -826,16 +874,91 @@ class QAInspectionDialog(QDialog):
                 self.table.setItem(r, 2, iss_item)
                 self.table.setItem(r, 3, src_item)
                 self.table.setItem(r, 4, dst_item)
+
+            if category_counts:
+                ordered = sorted(category_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+                summary_parts = [f"{cnt}× {cat}" for cat, cnt in ordered]
+                self.lbl_issue_summary.setText("Resumo por tipo: " + " • ".join(summary_parts))
+                self.issue_filter_combo.blockSignals(True)
+                try:
+                    self.issue_filter_combo.clear()
+                    self.issue_filter_combo.addItem(f"Todos os tipos ({len(self.problematic_segments)})", "")
+                    for cat, cnt in ordered:
+                        self.issue_filter_combo.addItem(f"{cat} ({cnt})", cat)
+                finally:
+                    self.issue_filter_combo.blockSignals(False)
+            else:
+                self.lbl_issue_summary.setText("Resumo por tipo: nenhum problema detalhado.")
+
             self.table.resizeRowsToContents()
         finally:
             self._loading = False
+        self._apply_filter()
+
+    def _apply_filter(self) -> None:
+        query = self.filter_edit.text().strip().lower()
+        selected_cat = (self.issue_filter_combo.currentData() or "").strip().lower()
+        visible = 0
+        total = self.table.rowCount()
+        for r in range(total):
+            ch_txt = (self.table.item(r, 1).text() if self.table.item(r, 1) else "").lower()
+            iss_txt = (self.table.item(r, 2).text() if self.table.item(r, 2) else "").lower()
+            src_txt = (self.table.item(r, 3).text() if self.table.item(r, 3) else "").lower()
+            dst_txt = (self.table.item(r, 4).text() if self.table.item(r, 4) else "").lower()
+
+            cat_ok = True
+            if selected_cat:
+                seg_issues = self.problematic_segments[r].get("issues") or []
+                cat_ok = any(self._issue_category(i).lower() == selected_cat for i in seg_issues)
+
+            query_ok = True
+            if query:
+                query_ok = (
+                    query in ch_txt
+                    or query in iss_txt
+                    or query in src_txt
+                    or query in dst_txt
+                )
+
+            show = cat_ok and query_ok
+            self.table.setRowHidden(r, not show)
+            if show:
+                visible += 1
+        self.lbl_filter_count.setText(f"{visible}/{total}")
 
     def _set_all_checked(self, checked: bool) -> None:
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
         for r in range(self.table.rowCount()):
+            if self.table.isRowHidden(r):
+                continue
             item = self.table.item(r, 0)
             if item:
                 item.setCheckState(state)
+
+    def _approve_selected(self) -> None:
+        """Mark checked visible rows as manually approved (manual=1) so QA permanently ignores them."""
+        self._loading = True
+        try:
+            for r, seg in enumerate(self.problematic_segments):
+                if self.table.isRowHidden(r):
+                    continue
+                chk = self.table.item(r, 0)
+                if not chk or chk.checkState() != Qt.CheckState.Checked:
+                    continue
+                cache_key = seg.get("cache_key") or ""
+                dst_item = self.table.item(r, 4)
+                dst_text = dst_item.text() if dst_item else (seg.get("dst") or "")
+                if cache_key:
+                    self.cache.set(cache_key, seg.get("src") or "", dst_text, manual=1)
+                    seg["dst"] = dst_text
+                    self.manual_edits_count += 1
+                    chk.setCheckState(Qt.CheckState.Unchecked)
+                    iss = self.table.item(r, 2)
+                    if iss:
+                        iss.setText("Aprovado manualmente ✓")
+                        iss.setForeground(QColor("#4ade80"))
+        finally:
+            self._loading = False
 
     def _on_cell_changed(self, row: int, col: int) -> None:
         if self._loading or col != 4 or not (0 <= row < len(self.problematic_segments)):

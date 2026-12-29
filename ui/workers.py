@@ -11,17 +11,20 @@ from PySide6.QtCore import QObject, QThread, Signal
 
 from book_analyzer import analyze_book, auto_generate_book_glossary, classify_terms_with_llm
 from glossary import Glossary, load_book_glossary
-from job_store import JobStore
+from job_store import JobStore, compute_file_hash
 from mobi_processor import add_book_to_calibre, find_ebook_convert
 from pipeline import estimate_translation_workload, export_partial, translate_book
 from providers import ProviderProfile, discover_local_servers
+from qa import check_segment, run_qa_batch
 from translator_engine import (
     BaseTranslator,
+    HybridTranslator,
     LMStudioTranslator,
     OllamaTranslator,
     OpenAICompatibleTranslator,
     TranslationCache,
     TranslationCancelled,
+    _split_outer_whitespace,
     build_translator,
     register_log_listener,
     unregister_log_listener,
@@ -113,6 +116,7 @@ class PartialExportWorker(QObject):
         mobi_output_format: str,
         chapter_range: Optional[tuple[int, int]] = None,
         skip_non_narrative: bool = False,
+        strip_watermarks: bool = True,
     ) -> None:
         super().__init__()
         self.input_path = input_path
@@ -123,6 +127,7 @@ class PartialExportWorker(QObject):
         self.mobi_output_format = mobi_output_format
         self.chapter_range = chapter_range
         self.skip_non_narrative = skip_non_narrative
+        self.strip_watermarks = strip_watermarks
         self._running = False
 
     def isRunning(self) -> bool:
@@ -144,6 +149,7 @@ class PartialExportWorker(QObject):
                 mobi_output_format=self.mobi_output_format,
                 chapter_range=self.chapter_range,
                 skip_non_narrative=self.skip_non_narrative,
+                strip_watermarks=self.strip_watermarks,
             )
             self.export_ok.emit(res_path)
         except Exception as exc:
@@ -370,6 +376,153 @@ class EstimateWorker(QObject):
             self._running = False
 
 
+def _run_surgical_qa_retranslate(
+    settings: dict[str, Any],
+    cache: TranslationCache,
+    problematic_segments: list[dict[str, Any]],
+    cancel_check: Any,
+    progress_cb: Any,
+    log_cb: Any,
+    log_prefix: str = "[QA Cirúrgico]",
+) -> BaseTranslator:
+    """Execute surgical QA retranslation (Pass 1 batched + Pass 2 individual 1-by-1 for LLMs)."""
+    keys_to_delete = [p["cache_key"] for p in problematic_segments if p.get("cache_key")]
+    if keys_to_delete:
+        cache.delete_many(keys_to_delete, preserve_manual=True)
+
+    qa_settings = dict(settings)
+    qa_settings["use_context"] = False
+    translator = _build_translator_from_settings(qa_settings, cache)
+
+    seen_srcs: set[str] = set()
+    unique_srcs: list[str] = []
+    qa_feedback_map: dict[str, dict[str, Any]] = {}
+    for p in problematic_segments:
+        src = p.get("src") or ""
+        if not src.strip():
+            continue
+        if src not in seen_srcs:
+            seen_srcs.add(src)
+            unique_srcs.append(src)
+        _lead, core, _trail = _split_outer_whitespace(src)
+        raw_issues = [str(iss) for iss in (p.get("issues") or []) if iss]
+        prev_dst = (p.get("dst") or "").strip()
+        if core not in qa_feedback_map:
+            qa_feedback_map[core] = {
+                "previous_dst": prev_dst,
+                "issues": list(dict.fromkeys(raw_issues)),
+            }
+        else:
+            existing = qa_feedback_map[core]
+            existing["issues"] = list(dict.fromkeys(existing["issues"] + raw_issues))
+            if not existing["previous_dst"] and prev_dst:
+                existing["previous_dst"] = prev_dst
+
+    is_llm = isinstance(
+        translator,
+        (OpenAICompatibleTranslator, OllamaTranslator, HybridTranslator),
+    )
+    if is_llm:
+        if isinstance(translator, HybridTranslator):
+            translator.use_context = False
+            translator.reviewer.use_context = False
+            translator.reviewer.max_batch_items = min(
+                int(getattr(translator.reviewer, "max_batch_items", 16)), 10
+            )
+            translator.reviewer.max_batch_chars = min(
+                int(getattr(translator.reviewer, "max_batch_chars", 2800)), 4000
+            )
+            translator._qa_feedback_map = qa_feedback_map
+            translator.reviewer._qa_feedback_map = qa_feedback_map
+        else:
+            translator.use_context = False
+            translator.max_batch_items = min(
+                int(getattr(translator, "max_batch_items", 16)), 10
+            )
+            translator.max_batch_chars = min(
+                int(getattr(translator, "max_batch_chars", 2800)), 4000
+            )
+            translator._qa_feedback_map = qa_feedback_map
+
+    total = max(1, len(unique_srcs))
+    progress_cb(0, total, f"{log_prefix} retraduzindo {len(unique_srcs)} trecho(s)...")
+
+    try:
+        if unique_srcs:
+            def _on_qa_progress(done: int, tot: int) -> None:
+                progress_cb(
+                    int(done),
+                    max(1, int(tot)),
+                    f"{log_prefix} {done}/{tot} trechos...",
+                )
+
+            translator.translate_batch(
+                unique_srcs,
+                cancel_check=cancel_check,
+                progress_cb=_on_qa_progress,
+            )
+
+        if cancel_check():
+            raise TranslationCancelled("Retradução QA cancelada pelo usuário.")
+
+        # Automatic 1-by-1 micro-retry pass (max 1 retry) for stubborn stragglers on LLM engines
+        if is_llm and unique_srcs and not cancel_check():
+            pass1_keys = [translator.cache_key_for(s) for s in unique_srcs]
+            cached_after = cache.get_many([k for k in pass1_keys if k])
+            retry_srcs: list[str] = []
+            retry_keys: list[str] = []
+            retry_feedback: dict[str, dict[str, Any]] = {}
+            for src, key in zip(unique_srcs, pass1_keys):
+                cached_dst = cached_after.get(key, "") if key else ""
+                rem_issues = check_segment(src, cached_dst, glossary=translator.glossary_obj)
+                if rem_issues:
+                    retry_srcs.append(src)
+                    if key:
+                        retry_keys.append(key)
+                    _lead, core, _trail = _split_outer_whitespace(src)
+                    retry_feedback[core] = {
+                        "previous_dst": cached_dst.strip(),
+                        "issues": rem_issues,
+                    }
+
+            if retry_srcs:
+                log_cb(
+                    f"{log_prefix} Auto-refinamento individual (1 a 1) em {len(retry_srcs)} segmento(s) com pendência residual..."
+                )
+                if retry_keys:
+                    cache.delete_many(retry_keys, preserve_manual=True)
+                if isinstance(translator, HybridTranslator):
+                    translator.reviewer.max_batch_items = 1
+                    translator._qa_feedback_map = retry_feedback
+                    translator.reviewer._qa_feedback_map = retry_feedback
+                else:
+                    translator.max_batch_items = 1
+                    translator._qa_feedback_map = retry_feedback
+
+                def _on_retry_progress(done: int, tot: int) -> None:
+                    progress_cb(
+                        int(done),
+                        max(1, int(tot)),
+                        f"QA Auto-refinamento (1 a 1): {done}/{tot} trechos...",
+                    )
+
+                translator.translate_batch(
+                    retry_srcs,
+                    cancel_check=cancel_check,
+                    progress_cb=_on_retry_progress,
+                )
+    finally:
+        if hasattr(translator, "_qa_feedback_map"):
+            translator._qa_feedback_map = None
+        if isinstance(translator, HybridTranslator) and hasattr(translator.reviewer, "_qa_feedback_map"):
+            translator.reviewer._qa_feedback_map = None
+
+    if cancel_check():
+        raise TranslationCancelled("Retradução QA cancelada pelo usuário.")
+
+    return translator
+
+
 class TranslationWorker(QThread):
     progress_changed = Signal(int, int, str)
     chapter_done = Signal(int)
@@ -437,6 +590,8 @@ class TranslationWorker(QThread):
 
             self._emit_log(f"Iniciando tradução com motor '{self.settings['engine']}'...")
             translator = _build_translator_from_settings(self.settings, self.cache)
+            strip_watermarks = bool(self.settings.get("strip_watermarks", True))
+            auto_qa_fix = bool(self.settings.get("auto_qa_fix", False))
 
             def _on_progress(current: int, total: int, message: str) -> None:
                 self.progress_changed.emit(int(current), max(1, int(total)), message)
@@ -454,7 +609,54 @@ class TranslationWorker(QThread):
                 chapter_range=self.settings.get("chapter_range"),
                 chapter_done_cb=self.chapter_done.emit,
                 skip_non_narrative=bool(self.settings.get("skip_non_narrative", False)),
+                strip_watermarks=strip_watermarks,
             )
+
+            if auto_qa_fix and not self.cancel_event.is_set():
+                effective_hash = book_hash or compute_file_hash(self.input_path)
+                latest_job = self.job_store.get_latest_job(effective_hash)
+                if latest_job:
+                    done_segs = self.job_store.get_segments_by_status(latest_job["job_id"], ("done",))
+                    seg_keys = [s["cache_key"] for s in done_segs if s.get("cache_key")]
+                    cached_map = self.cache.get_many(seg_keys) if seg_keys else {}
+                    manual_keys = self.cache.get_manual_keys(seg_keys) if seg_keys else set()
+                    qa_segments = [
+                        (s["cache_key"], s["source_text"], cached_map[s["cache_key"]])
+                        for s in done_segs
+                        if s.get("cache_key") in cached_map and s.get("cache_key") not in manual_keys
+                    ]
+                    if qa_segments:
+                        qa_res = run_qa_batch(qa_segments, glossary=getattr(translator, "glossary_obj", None))
+                        problematic = qa_res.get("problematic", [])
+                        if problematic and not self.cancel_event.is_set():
+                            self._emit_log(
+                                f"[Auto-QA] Corrigindo automaticamente {len(problematic)} segmento(s) antes de finalizar..."
+                            )
+                            qa_translator = _run_surgical_qa_retranslate(
+                                settings=self.settings,
+                                cache=self.cache,
+                                problematic_segments=problematic,
+                                cancel_check=self.cancel_event.is_set,
+                                progress_cb=self.progress_changed.emit,
+                                log_cb=self._emit_log,
+                                log_prefix="[Auto-QA]",
+                            )
+                            self.progress_changed.emit(
+                                100, 100, "Auto-QA: reconstruindo arquivo final corrigido..."
+                            )
+                            final_path = export_partial(
+                                input_path=self.input_path,
+                                output_path=self.output_path,
+                                base_translator=qa_translator,
+                                cache=self.cache,
+                                bilingual=bool(self.settings.get("bilingual", False)),
+                                mobi_output_format=self.settings.get("mobi_output_format", "mobi"),
+                                chapter_range=self.settings.get("chapter_range"),
+                                skip_non_narrative=bool(self.settings.get("skip_non_narrative", False)),
+                                strip_watermarks=strip_watermarks,
+                            )
+                        else:
+                            self._emit_log("[Auto-QA] Verificação concluída: 0 problemas encontrados.")
 
             if hasattr(translator, "get_usage_summary"):
                 usage = translator.get_usage_summary()
@@ -518,43 +720,21 @@ class QARetranslateWorker(QThread):
     def run(self) -> None:
         register_log_listener(self._emit_log)
         try:
-            keys_to_delete = [p["cache_key"] for p in self.problematic_segments if p.get("cache_key")]
-            if keys_to_delete:
-                self.cache.delete_many(keys_to_delete, preserve_manual=True)
-
-            translator = _build_translator_from_settings(self.settings, self.cache)
-
-            seen_srcs: set[str] = set()
-            unique_srcs: list[str] = []
-            for p in self.problematic_segments:
-                src = p.get("src") or ""
-                if src.strip() and src not in seen_srcs:
-                    seen_srcs.add(src)
-                    unique_srcs.append(src)
-
-            total = max(1, len(unique_srcs))
+            unique_count = len({p.get("src") for p in self.problematic_segments if (p.get("src") or "").strip()})
             self._emit_log(
-                f"[QA Cirúrgico] Retraduzindo exclusivamente {len(unique_srcs)} segmento(s) problemático(s) (restante preservado no cache)..."
+                f"[QA Cirúrgico] Retraduzindo exclusivamente {unique_count} segmento(s) problemático(s) (restante preservado no cache)..."
             )
-            self.progress_changed.emit(0, total, f"QA Cirúrgico: retraduzindo {len(unique_srcs)} trecho(s)...")
+            translator = _run_surgical_qa_retranslate(
+                settings=self.settings,
+                cache=self.cache,
+                problematic_segments=self.problematic_segments,
+                cancel_check=self.cancel_event.is_set,
+                progress_cb=self.progress_changed.emit,
+                log_cb=self._emit_log,
+                log_prefix="[QA Cirúrgico]",
+            )
 
-            if unique_srcs:
-                def _on_qa_progress(done: int, tot: int) -> None:
-                    self.progress_changed.emit(
-                        int(done),
-                        max(1, int(tot)),
-                        f"QA Cirúrgico: {done}/{tot} trechos...",
-                    )
-
-                translator.translate_batch(
-                    unique_srcs,
-                    cancel_check=self.cancel_event.is_set,
-                    progress_cb=_on_qa_progress,
-                )
-
-            if self.cancel_event.is_set():
-                raise TranslationCancelled("Retradução QA cancelada pelo usuário.")
-
+            total = max(1, unique_count)
             self.progress_changed.emit(total, total, "Reconstruindo livro atualizado a partir do cache...")
             final_path = export_partial(
                 input_path=self.input_path,
@@ -565,6 +745,7 @@ class QARetranslateWorker(QThread):
                 mobi_output_format=self.settings.get("mobi_output_format", "mobi"),
                 chapter_range=self.settings.get("chapter_range"),
                 skip_non_narrative=bool(self.settings.get("skip_non_narrative", False)),
+                strip_watermarks=bool(self.settings.get("strip_watermarks", True)),
             )
             self._emit_log(f"[QA Cirúrgico] Concluído! Arquivo atualizado em: {final_path}")
             self.finished_ok.emit(final_path)

@@ -5,56 +5,27 @@ from __future__ import annotations
 from collections import Counter
 import re
 from typing import Optional
-import unicodedata
 
+from engine.cache import (
+    _HOMOGLYPH_MAP,
+    _IGNORABLE_WATERMARK_RE,
+    _normalize_homoglyphs,
+    is_ignorable_identical as _is_ignorable_identical,
+)
 from glossary import Glossary
 from translator_engine import fix_glued_punctuation
 
 
-_IGNORABLE_WATERMARK_RE = re.compile(
-    r"(freewe[bɓ]novel|novelfull|webnovel|readlightnovel|wuxiaworld)",
-    re.IGNORECASE,
-)
-
-_HOMOGLYPH_MAP = str.maketrans({
-    "ƒ": "f", "ſ": "f",
-    "г": "r", "ɾ": "r", "ŕ": "r", "ř": "r", "ʀ": "r",
-    "ē": "e", "ё": "e", "е": "e", "ℯ": "e", "є": "e", "э": "e",
-    "ɓ": "b", "Ь": "b", "ь": "b", "в": "b",
-    "૦": "o", "σ": "o", "ѳ": "o", "ο": "o", "о": "o", "0": "o", "ø": "o",
-    "ѵ": "v", "ν": "v",
-    "ɭ": "l", "1": "l", "ı": "i", "і": "i", "ι": "i",
-    "๓": "m", "м": "m",
-    "α": "a", "а": "a",
-    "с": "c", "ϲ": "c",
-    "η": "n", "п": "n", "и": "n",
-    "τ": "t", "т": "t",
-    "ω": "w", "ш": "w",
-})
-
-
-def _normalize_homoglyphs(text: str) -> str:
-    decomposed = unicodedata.normalize("NFKD", text or "")
-    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
-    return stripped.lower().translate(_HOMOGLYPH_MAP)
-
-
-def _is_ignorable_identical(text: str) -> bool:
-    """Return True for onomatopoeia repetitions or pirate-site watermarks allowed unchanged."""
-    clean = (text or "").strip()
-    if not clean:
-        return True
-    if (
-        _IGNORABLE_WATERMARK_RE.search(clean)
-        or _IGNORABLE_WATERMARK_RE.search(_normalize_homoglyphs(clean))
-        or any(0x1D400 <= ord(ch) <= 0x1D7FF for ch in clean)
-    ):
-        return True
-    if len(clean) <= 45:
-        words = [w.lower() for w in re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ]+", clean)]
-        if words and len(set(words)) <= 2:
-            return True
-    return False
+def _compile_term_pattern(term: str, *, ignore_case: bool = True) -> re.Pattern:
+    """Compile a word-boundary-safe pattern consistent with Glossary._get_compiled_entries."""
+    src = term.strip()
+    pattern = r"(?i)" if ignore_case else ""
+    if re.match(r"^\w", src):
+        pattern += r"\b"
+    pattern += re.escape(src)
+    if re.search(r"\w$", src):
+        pattern += r"\b"
+    return re.compile(pattern)
 
 
 def check_segment(
@@ -116,11 +87,27 @@ def check_segment(
     # 6. Glossary compliance ('keep' preserved and 'translate' not left verbatim)
     if glossary and not glossary.is_empty():
         relevant = glossary.relevant_for(src)
+        covered_spans: list[tuple[int, int]] = []
+
+        def _is_covered(start: int, end: int) -> bool:
+            return any(cs <= start and end <= ce for cs, ce in covered_spans)
+
         for entry in relevant:
+            src_pat = _compile_term_pattern(entry.source, ignore_case=True)
+            matches = list(src_pat.finditer(src))
+            uncovered = [m for m in matches if not _is_covered(m.start(), m.end())]
+            if not uncovered:
+                continue
+
             if entry.strategy == "keep":
-                # Term must appear in destination
-                pattern = re.compile(r"\b" + re.escape(entry.source) + r"\b", re.IGNORECASE)
-                if not pattern.search(dst):
+                if any(ch.isupper() for ch in entry.source):
+                    active = [m for m in uncovered if any(ch.isupper() for ch in m.group(0))]
+                    if not active:
+                        continue
+                else:
+                    active = uncovered
+                covered_spans.extend((m.start(), m.end()) for m in active)
+                if not src_pat.search(dst):
                     issues.append(f"Termo protegido ausente na tradução: '{entry.source}'.")
             elif (
                 entry.strategy == "translate"
@@ -128,8 +115,8 @@ def check_segment(
                 and entry.target
                 and entry.source.lower() != entry.target.lower()
             ):
-                src_pat = re.compile(r"\b" + re.escape(entry.source) + r"\b", re.IGNORECASE)
-                tgt_pat = re.compile(r"\b" + re.escape(entry.target) + r"\b", re.IGNORECASE)
+                covered_spans.extend((m.start(), m.end()) for m in uncovered)
+                tgt_pat = _compile_term_pattern(entry.target, ignore_case=True)
                 if src_pat.search(dst) and not tgt_pat.search(dst):
                     issues.append(
                         f"Termo do glossário não traduzido: '{entry.source}' (esperado: '{entry.target}')."

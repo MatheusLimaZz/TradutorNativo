@@ -56,6 +56,7 @@ def translate_book(
     chapter_range: Optional[tuple[int, int]] = None,
     chapter_done_cb: Optional[Callable[[int], None]] = None,
     skip_non_narrative: bool = False,
+    strip_watermarks: bool = True,
 ) -> str:
     """Route translation to the appropriate structure-preserving processor."""
     ext = os.path.splitext(input_path)[1].lower()
@@ -76,6 +77,7 @@ def translate_book(
             chapter_range=chapter_range,
             chapter_done_cb=chapter_done_cb,
             skip_non_narrative=skip_non_narrative,
+            strip_watermarks=strip_watermarks,
         )
 
     if ext == ".pdf":
@@ -116,6 +118,7 @@ def export_partial(
     mobi_output_format: str = "mobi",
     chapter_range: Optional[tuple[int, int]] = None,
     skip_non_narrative: bool = False,
+    strip_watermarks: bool = True,
 ) -> str:
     """Generate a partial translated book from currently cached segments without making any network calls."""
     cache_translator = CacheOnlyTranslator(base_translator, cache=cache)
@@ -127,6 +130,7 @@ def export_partial(
         mobi_output_format=mobi_output_format,
         chapter_range=chapter_range,
         skip_non_narrative=skip_non_narrative,
+        strip_watermarks=strip_watermarks,
     )
 
 

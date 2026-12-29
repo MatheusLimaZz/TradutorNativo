@@ -8,7 +8,31 @@ import re
 from typing import Optional
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt
-from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QLayout, QLayoutItem, QSizePolicy, QSpinBox, QWidget
+from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import QApplication, QComboBox, QDoubleSpinBox, QLayout, QLayoutItem, QSizePolicy, QSpinBox, QWidget
+
+
+def apply_dark_palette(app: Optional[QApplication]) -> None:
+    """Apply a dark Fusion QPalette so native controls (checkboxes, radios, tooltips) render crisply."""
+    if app is None:
+        return
+    pal = QPalette()
+    pal.setColor(QPalette.ColorRole.Window, QColor("#0b1120"))
+    pal.setColor(QPalette.ColorRole.WindowText, QColor("#e2e8f0"))
+    pal.setColor(QPalette.ColorRole.Base, QColor("#0b1323"))
+    pal.setColor(QPalette.ColorRole.AlternateBase, QColor("#131c31"))
+    pal.setColor(QPalette.ColorRole.ToolTipBase, QColor("#131c31"))
+    pal.setColor(QPalette.ColorRole.ToolTipText, QColor("#e2e8f0"))
+    pal.setColor(QPalette.ColorRole.Text, QColor("#e2e8f0"))
+    pal.setColor(QPalette.ColorRole.Button, QColor("#162238"))
+    pal.setColor(QPalette.ColorRole.ButtonText, QColor("#e2e8f0"))
+    pal.setColor(QPalette.ColorRole.BrightText, QColor("#ffffff"))
+    pal.setColor(QPalette.ColorRole.Link, QColor("#38bdf8"))
+    pal.setColor(QPalette.ColorRole.Highlight, QColor("#0ea5e9"))
+    pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#041e30"))
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor("#64748b"))
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor("#64748b"))
+    app.setPalette(pal)
 
 DARK_STYLESHEET = """
 QMainWindow, QDialog, QWidget#scrollContent {
@@ -96,8 +120,8 @@ QGroupBox {
     background-color: #131c31;
     border: 1px solid #22324d;
     border-radius: 12px;
-    margin-top: 14px;
-    padding: 18px 15px 13px 15px;
+    margin-top: 10px;
+    padding: 14px 14px 10px 14px;
     font-weight: 600;
     color: #e2e8f0;
 }
@@ -143,7 +167,7 @@ QFrame#dropZone {
     background-color: #0e1628;
     border: 2px dashed #334a6e;
     border-radius: 12px;
-    padding: 18px;
+    padding: 10px 14px;
 }
 QFrame#dropZone:hover {
     border-color: #38bdf8;
@@ -152,6 +176,73 @@ QFrame#dropZone:hover {
 QFrame#dropZone[dragActive="true"] {
     border-color: #22c55e;
     background-color: #122a36;
+}
+QFrame#advancedPanel, QFrame#ollamaPullPanel {
+    background-color: #0d1526;
+    border: 1px solid #1f2f4a;
+    border-radius: 10px;
+}
+QLabel#presetSummaryLabel {
+    background-color: #0c172b;
+    border: 1px solid #1e3557;
+    border-radius: 8px;
+    padding: 7px 12px;
+    color: #93c5fd;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#qaSummaryLabel {
+    background-color: #101b30;
+    border: 1px solid #243656;
+    border-radius: 8px;
+    padding: 6px 12px;
+    color: #fde68a;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton[presetCard="true"] {
+    background-color: #0f1a2e;
+    color: #cbd5e1;
+    border: 1px solid #253859;
+    border-radius: 10px;
+    padding: 9px 14px;
+    font-size: 13px;
+    font-weight: 600;
+}
+QPushButton[presetCard="true"]:hover:enabled {
+    border-color: #38bdf8;
+    background-color: #162642;
+    color: #f8fafc;
+}
+QPushButton[presetCard="true"]:checked {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #153459, stop:1 #0f2744);
+    border: 1.5px solid #38bdf8;
+    color: #7dd3fc;
+    font-weight: 700;
+}
+QPushButton[collapsibleToggle="true"] {
+    background-color: #0f1a2e;
+    color: #94a3b8;
+    border: 1px solid #233554;
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    text-align: left;
+}
+QPushButton[collapsibleToggle="true"]:hover:enabled {
+    border-color: #38bdf8;
+    background-color: #16233b;
+    color: #e2e8f0;
+}
+QPushButton[collapsibleToggle="true"]:checked {
+    background-color: #13233d;
+    border-color: #2d4e7a;
+    color: #7dd3fc;
+}
+QPushButton[readerTool="true"] {
+    padding: 6px 11px;
+    font-size: 12px;
 }
 QLineEdit, QComboBox, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox {
     background-color: #0b1323;
@@ -215,16 +306,21 @@ QPushButton:disabled {
     color: #64748b;
 }
 QPushButton#btnPrimary {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #38bdf8, stop:1 #0ea5e9);
-    color: #06253a;
-    border: none;
-    padding: 10px 20px;
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #38bdf8, stop:1 #0284c7);
+    color: #041e30;
+    border: 1px solid #7dd3fc;
+    border-radius: 9px;
+    padding: 10px 22px;
     font-size: 14px;
     font-weight: 700;
 }
 QPushButton#btnPrimary:hover:enabled {
     background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #7dd3fc, stop:1 #38bdf8);
-    color: #06253a;
+    color: #041e30;
+}
+QPushButton#btnPrimary:pressed:enabled {
+    background-color: #0284c7;
+    color: #f8fafc;
 }
 QPushButton#btnSuccess {
     background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #22c55e, stop:1 #16a34a);
@@ -277,15 +373,16 @@ QCheckBox, QRadioButton {
 QProgressBar {
     background-color: #0b1323;
     border: 1px solid #273854;
-    border-radius: 8px;
-    height: 20px;
+    border-radius: 9px;
+    height: 22px;
     text-align: center;
     color: #f8fafc;
+    font-size: 12px;
     font-weight: 700;
 }
 QProgressBar::chunk {
     background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0284c7, stop:0.55 #38bdf8, stop:1 #22c55e);
-    border-radius: 7px;
+    border-radius: 8px;
 }
 """
 

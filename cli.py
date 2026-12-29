@@ -10,13 +10,17 @@ from typing import Optional
 
 from book_analyzer import auto_generate_book_glossary
 from glossary import Glossary, load_book_glossary
-from job_store import compute_file_hash
-from pipeline import translate_book
+from job_store import JobStore, compute_file_hash
+from pipeline import export_partial, translate_book
 from providers import get_profile_by_id
+from qa import check_segment, run_qa_batch
 from translator_engine import (
+    HybridTranslator,
     LMStudioTranslator,
     OllamaTranslator,
+    OpenAICompatibleTranslator,
     TranslationCache,
+    _split_outer_whitespace,
     build_translator,
 )
 
@@ -103,12 +107,173 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Desativar injeção de contexto dos parágrafos anteriores",
     )
     parser.add_argument(
+        "--strip-watermarks",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Remover automaticamente watermarks de sites de webnovels na escrita do EPUB (padrão: ativado)",
+    )
+    parser.add_argument(
+        "--auto-qa",
+        action="store_true",
+        help="Executar Auto-QA e correção cirúrgica automática ao final da tradução",
+    )
+    parser.add_argument(
         "--mobi-format",
         choices=["mobi", "azw3", "epub"],
         default="mobi",
         help="Formato de saída quando a entrada for MOBI/AZW3 (padrão: mobi)",
     )
     return parser
+
+
+def _run_cli_auto_qa(
+    *,
+    input_path: str,
+    output_path: str,
+    book_hash: str,
+    job_store: JobStore,
+    cache: TranslationCache,
+    translator,
+    qa_translator,
+    bilingual: bool,
+    mobi_output_format: str,
+    chapter_range: Optional[tuple[int, int]],
+    skip_non_narrative: bool,
+    strip_watermarks: bool,
+) -> Optional[str]:
+    latest_job = job_store.get_latest_job(book_hash)
+    if not latest_job:
+        return None
+    done_segs = job_store.get_segments_by_status(latest_job["job_id"], ("done",))
+    seg_keys = [s["cache_key"] for s in done_segs if s.get("cache_key")]
+    cached_map = cache.get_many(seg_keys) if seg_keys else {}
+    qa_segments = [
+        (s["cache_key"], s["source_text"], cached_map[s["cache_key"]])
+        for s in done_segs
+        if s.get("cache_key") in cached_map
+    ]
+    if not qa_segments:
+        return None
+
+    qa_res = run_qa_batch(qa_segments, glossary=getattr(translator, "glossary_obj", None))
+    problematic = qa_res.get("problematic", [])
+    if not problematic:
+        print("[Auto-QA] Verificação concluída: 0 problemas encontrados.", flush=True)
+        return None
+
+    print(
+        f"[Auto-QA] Corrigindo automaticamente {len(problematic)} segmento(s) antes de finalizar...",
+        flush=True,
+    )
+    keys_to_delete = [p["cache_key"] for p in problematic if p.get("cache_key")]
+    if keys_to_delete:
+        cache.delete_many(keys_to_delete, preserve_manual=True)
+
+    seen_srcs: set[str] = set()
+    unique_srcs: list[str] = []
+    qa_feedback_map: dict[str, dict] = {}
+    for p in problematic:
+        src = p.get("src") or ""
+        if not src.strip():
+            continue
+        if src not in seen_srcs:
+            seen_srcs.add(src)
+            unique_srcs.append(src)
+        _lead, core, _trail = _split_outer_whitespace(src)
+        raw_issues = [str(iss) for iss in (p.get("issues") or []) if iss]
+        prev_dst = (p.get("dst") or "").strip()
+        if core not in qa_feedback_map:
+            qa_feedback_map[core] = {
+                "previous_dst": prev_dst,
+                "issues": list(dict.fromkeys(raw_issues)),
+            }
+        else:
+            existing = qa_feedback_map[core]
+            existing["issues"] = list(dict.fromkeys(existing["issues"] + raw_issues))
+            if not existing["previous_dst"] and prev_dst:
+                existing["previous_dst"] = prev_dst
+
+    is_llm = isinstance(
+        qa_translator,
+        (OpenAICompatibleTranslator, OllamaTranslator, HybridTranslator),
+    )
+    if is_llm:
+        if isinstance(qa_translator, HybridTranslator):
+            qa_translator.use_context = False
+            qa_translator.reviewer.use_context = False
+            qa_translator.reviewer.max_batch_items = min(
+                int(getattr(qa_translator.reviewer, "max_batch_items", 16)), 10
+            )
+            qa_translator.reviewer.max_batch_chars = min(
+                int(getattr(qa_translator.reviewer, "max_batch_chars", 2800)), 4000
+            )
+            qa_translator._qa_feedback_map = qa_feedback_map
+            qa_translator.reviewer._qa_feedback_map = qa_feedback_map
+        else:
+            qa_translator.use_context = False
+            qa_translator.max_batch_items = min(
+                int(getattr(qa_translator, "max_batch_items", 16)), 10
+            )
+            qa_translator.max_batch_chars = min(
+                int(getattr(qa_translator, "max_batch_chars", 2800)), 4000
+            )
+            qa_translator._qa_feedback_map = qa_feedback_map
+
+    try:
+        if unique_srcs:
+            qa_translator.translate_batch(unique_srcs)
+
+        if is_llm and unique_srcs:
+            pass1_keys = [qa_translator.cache_key_for(s) for s in unique_srcs]
+            cached_after = cache.get_many([k for k in pass1_keys if k])
+            retry_srcs: list[str] = []
+            retry_keys: list[str] = []
+            retry_feedback: dict[str, dict] = {}
+            for src, key in zip(unique_srcs, pass1_keys):
+                cached_dst = cached_after.get(key, "") if key else ""
+                rem_issues = check_segment(src, cached_dst, glossary=qa_translator.glossary_obj)
+                if rem_issues:
+                    retry_srcs.append(src)
+                    if key:
+                        retry_keys.append(key)
+                    _lead, core, _trail = _split_outer_whitespace(src)
+                    retry_feedback[core] = {
+                        "previous_dst": cached_dst.strip(),
+                        "issues": rem_issues,
+                    }
+
+            if retry_srcs:
+                print(
+                    f"[Auto-QA] Auto-refinamento individual (1 a 1) em {len(retry_srcs)} segmento(s)...",
+                    flush=True,
+                )
+                if retry_keys:
+                    cache.delete_many(retry_keys, preserve_manual=True)
+                if isinstance(qa_translator, HybridTranslator):
+                    qa_translator.reviewer.max_batch_items = 1
+                    qa_translator._qa_feedback_map = retry_feedback
+                    qa_translator.reviewer._qa_feedback_map = retry_feedback
+                else:
+                    qa_translator.max_batch_items = 1
+                    qa_translator._qa_feedback_map = retry_feedback
+                qa_translator.translate_batch(retry_srcs)
+    finally:
+        if hasattr(qa_translator, "_qa_feedback_map"):
+            qa_translator._qa_feedback_map = None
+        if isinstance(qa_translator, HybridTranslator) and hasattr(qa_translator.reviewer, "_qa_feedback_map"):
+            qa_translator.reviewer._qa_feedback_map = None
+
+    return export_partial(
+        input_path=input_path,
+        output_path=output_path,
+        base_translator=qa_translator,
+        cache=cache,
+        bilingual=bilingual,
+        mobi_output_format=mobi_output_format,
+        chapter_range=chapter_range,
+        skip_non_narrative=skip_non_narrative,
+        strip_watermarks=strip_watermarks,
+    )
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -158,13 +323,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         active_glossary.merge(Glossary.from_text(args.glossary), overwrite=True)
 
     cache = TranslationCache()
+    job_store = JobStore(cache.db_path) if args.auto_qa else None
     try:
         resolved_model = args.model or (
             provider_profile.model
             if provider_profile is not None
             else ("local-model" if args.engine == "lmstudio" else "qwen2.5:7b")
         )
-        translator = build_translator(
+        translator_kwargs = dict(
             engine=args.engine,
             source_lang=args.source,
             target_lang=args.target,
@@ -180,6 +346,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             openai_workers=max(1, args.workers) if args.workers is not None else 1,
             provider_profile=provider_profile,
             editorial_ptbr=args.editorial_ptbr,
+        )
+        translator = build_translator(
+            **translator_kwargs,
             use_context=not args.no_context,
         )
 
@@ -194,9 +363,29 @@ def main(argv: Optional[list[str]] = None) -> int:
             bilingual=args.bilingual,
             mobi_output_format=args.mobi_format,
             progress_callback=_on_progress,
+            job_store=job_store,
             chapter_range=chapter_range,
             skip_non_narrative=args.skip_non_narrative,
+            strip_watermarks=args.strip_watermarks,
         )
+        if args.auto_qa and job_store is not None:
+            qa_translator = build_translator(**translator_kwargs, use_context=False)
+            rebuilt = _run_cli_auto_qa(
+                input_path=args.input,
+                output_path=output_path,
+                book_hash=book_hash,
+                job_store=job_store,
+                cache=cache,
+                translator=translator,
+                qa_translator=qa_translator,
+                bilingual=args.bilingual,
+                mobi_output_format=args.mobi_format,
+                chapter_range=chapter_range,
+                skip_non_narrative=args.skip_non_narrative,
+                strip_watermarks=args.strip_watermarks,
+            )
+            if rebuilt:
+                result = rebuilt
         if hasattr(translator, "get_usage_summary"):
             usage = translator.get_usage_summary()
             if usage.get("total_tokens", 0) > 0:
@@ -207,6 +396,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"Concluído! Arquivo salvo em: {result}")
         return 0
     finally:
+        if job_store is not None:
+            job_store.close()
         cache.close()
 
 

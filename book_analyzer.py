@@ -422,6 +422,9 @@ def auto_generate_book_glossary(
                 )
             entries = []
 
+    if entries:
+        entries, _removed, _normalized = clean_glossary_entries(entries)
+
     if not entries:
         entries = [
             GlossaryEntry(
@@ -432,6 +435,7 @@ def auto_generate_book_glossary(
             )
             for t in filtered_terms
         ]
+        entries, _removed, _normalized = clean_glossary_entries(entries)
 
     glossary = Glossary(entries=entries)
     if book_hash and not glossary.is_empty():

@@ -28,6 +28,9 @@ class JobStore:
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA cache_size=-32000")
+            self._conn.execute("PRAGMA temp_store=MEMORY")
+            self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS jobs (
@@ -262,6 +265,37 @@ class JobStore:
                     WHERE job_id = ? AND chapter = ?
                     """,
                     (status, job_id, chapter_idx),
+                )
+            self._conn.commit()
+
+    def set_chapters_status_batch(
+        self,
+        job_id: str,
+        updates: list[tuple[int, str, Optional[int]]],
+    ) -> None:
+        """Update multiple chapter statuses in a single SQLite transaction."""
+        if not updates:
+            return
+        with self._lock:
+            with_done = [(st, ds, job_id, ch) for ch, st, ds in updates if ds is not None]
+            without_done = [(st, job_id, ch) for ch, st, ds in updates if ds is None]
+            if with_done:
+                self._conn.executemany(
+                    """
+                    UPDATE job_chapters
+                    SET status = ?, done_segments = ?
+                    WHERE job_id = ? AND chapter = ?
+                    """,
+                    with_done,
+                )
+            if without_done:
+                self._conn.executemany(
+                    """
+                    UPDATE job_chapters
+                    SET status = ?
+                    WHERE job_id = ? AND chapter = ?
+                    """,
+                    without_done,
                 )
             self._conn.commit()
 

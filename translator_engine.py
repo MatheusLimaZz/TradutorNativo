@@ -24,6 +24,7 @@ from engine.cache import (
     _LOG_LOCK,
     _log_event,
     _should_cache,
+    is_ignorable_identical,
     register_log_listener,
     unregister_log_listener,
 )
@@ -36,6 +37,7 @@ from engine.prompts import (
     _finalize_compact_group,
     _find_compact_markers,
     _format_context_block,
+    _format_qa_feedback_block,
     _is_thinking_model,
     _parse_compact_response,
     _split_outer_whitespace,
@@ -48,6 +50,9 @@ from glossary import Glossary, GlossaryEntry
 _ORIGINAL_REQUESTS_POST = requests.post
 _REASONING_LOCK = threading.Lock()
 _UNSUPPORTED_REASONING_MODELS: set[tuple[str, str]] = set()
+_XML_SEG_RE = re.compile(r'<seg\s+id=[\"\']?(\d+)[\"\']?\s*>([\s\S]*?)</seg>')
+_SINGLE_SEG_RE = re.compile(r'^<seg\s+id=[\"\']?\d+[\"\']?\s*>([\s\S]*?)</seg>$')
+_GOOGLE_DELIM_SPLIT_RE = re.compile(r"\s*\[\[\[\s*987\s*\]\]\]\s*")
 
 
 def _make_session(pool_size: int = 12) -> requests.Session:
@@ -204,6 +209,7 @@ class BaseTranslator:
 
         pending_entries: list[tuple[int, str, str, str, str]] = []
         keys_to_lookup: list[str] = []
+        core_to_key: dict[str, str] = {}
 
         for idx, raw in enumerate(texts):
             if cancel_check and cancel_check():
@@ -214,7 +220,10 @@ class BaseTranslator:
 
             lead, core, trail = _split_outer_whitespace(raw)
             outer_ws[idx] = (lead, trail)
-            key = self._cache_key(core)
+            key = core_to_key.get(core)
+            if key is None:
+                key = self._cache_key(core)
+                core_to_key[core] = key
             keys_to_lookup.append(key)
             pending_entries.append((idx, lead, core, trail, key))
 
@@ -223,16 +232,17 @@ class BaseTranslator:
         # Legacy fallback migration: if glossary is active and key was missed, check old whole-glossary key
         missing_entries = [e for e in pending_entries if e[4] not in cached_map]
         if missing_entries and self.glossary.strip():
-            legacy_keys_map = {self._legacy_cache_key(e[2]): e[4] for e in missing_entries}
+            key_to_core = {e[4]: e[2] for e in missing_entries}
+            legacy_keys_map = {self._legacy_cache_key(core): new_k for new_k, core in key_to_core.items()}
             legacy_found = self.cache.get_many(list(legacy_keys_map.keys()))
             if legacy_found:
                 migrated_rows = []
                 for leg_k, trans_val in legacy_found.items():
                     new_k = legacy_keys_map[leg_k]
                     cached_map[new_k] = trans_val
-                    matching_entry = next((e for e in missing_entries if e[4] == new_k), None)
-                    if matching_entry:
-                        migrated_rows.append((new_k, matching_entry[2], trans_val))
+                    core_val = key_to_core.get(new_k)
+                    if core_val is not None:
+                        migrated_rows.append((new_k, core_val, trans_val))
                 if migrated_rows:
                     self.cache.set_many(migrated_rows)
 
@@ -263,6 +273,7 @@ class BaseTranslator:
                 core: indices[0] for core, indices in uncached_core_to_indices.items()
             }
             self._skip_cache_cores: set[str] = set()
+            written_cores: set[str] = set()
 
             def _on_uncached_progress(done_unique: int, _total_unique: int) -> None:
                 if progress_cb:
@@ -280,9 +291,13 @@ class BaseTranslator:
                         for idx in uncached_core_to_indices.get(core, ()):
                             lead, trail = outer_ws[idx]
                             results[idx] = f"{lead}{translated_core}{trail}"
-                for core, translated_core in zip(src_batch, dst_batch):
-                    if core not in skip_set and _should_cache(core, translated_core):
-                        rows.append((self._cache_key(core), core, translated_core))
+                        if core not in skip_set and core not in written_cores and _should_cache(core, translated_core):
+                            key = core_to_key.get(core)
+                            if key is None:
+                                key = self._cache_key(core)
+                                core_to_key[core] = key
+                            rows.append((key, core, translated_core))
+                            written_cores.add(core)
                 if rows:
                     self.cache.set_many(rows)
 
@@ -294,12 +309,16 @@ class BaseTranslator:
             )
 
             skip_set = getattr(self, "_skip_cache_cores", set())
-            remaining_rows = [
-                (self._cache_key(core), core, translated_core)
-                for core, translated_core in zip(uncached_cores, translated_cores)
-                if core not in skip_set and _should_cache(core, translated_core)
-            ]
-            self.cache.set_many(remaining_rows)
+            remaining_rows = []
+            for core, translated_core in zip(uncached_cores, translated_cores):
+                if core not in written_cores and core not in skip_set and _should_cache(core, translated_core):
+                    key = core_to_key.get(core)
+                    if key is None:
+                        key = self._cache_key(core)
+                        core_to_key[core] = key
+                    remaining_rows.append((key, core, translated_core))
+            if remaining_rows:
+                self.cache.set_many(remaining_rows)
             for core, translated_core in zip(uncached_cores, translated_cores):
                 for idx in uncached_core_to_indices[core]:
                     lead, trail = outer_ws[idx]
@@ -389,6 +408,7 @@ class OllamaTranslator(BaseTranslator):
         self.compact_format = bool(compact_format)
         self.max_batch_chars = int(max_batch_chars)
         self.max_batch_items = int(max_batch_items)
+        self.preferred_group_size = max(24, self.max_batch_items * 2)
         self._think_param_supported = True
         self._thread_local = threading.local()
 
@@ -503,15 +523,18 @@ class OllamaTranslator(BaseTranslator):
 
     def _translate_single(self, text: str) -> str:
         system_prompt = self._build_system_prompt(single=True, batch_texts=[text])
+        qa_block = _format_qa_feedback_block(self, [text], mode="single")
+        if qa_block:
+            system_prompt = f"{system_prompt}\n\n{qa_block}"
         for attempt in range(3):
             try:
                 raw = self._call_chat(system_prompt, text)
                 cleaned = _strip_code_fences(raw)
-                seg_match = re.match(r"^<seg\s+id=[\"']?\d+[\"']?\s*>([\s\S]*?)</seg>$", cleaned)
+                seg_match = _SINGLE_SEG_RE.match(cleaned)
                 if seg_match:
                     cleaned = seg_match.group(1)
                 if cleaned:
-                    return cleaned
+                    return fix_glued_punctuation(cleaned)
             except RuntimeError:
                 raise
             except Exception:
@@ -525,6 +548,9 @@ class OllamaTranslator(BaseTranslator):
         prompt_lines = [f"[[{i}]] {txt}" for i, txt in enumerate(group)]
         user_prompt = f"{context_block}" + "\n".join(prompt_lines)
         system_prompt = self._build_system_prompt(single=False, batch_texts=group, compact=True)
+        qa_block = _format_qa_feedback_block(self, group, mode="compact")
+        if qa_block:
+            system_prompt = f"{system_prompt}\n\n{qa_block}"
 
         parsed: dict[int, str] = {}
         try:
@@ -536,15 +562,18 @@ class OllamaTranslator(BaseTranslator):
             _log_event(f"[{self.engine_name}] Erro no formato compacto: {exc}")
             parsed = {}
 
-        return _finalize_compact_group(
+        finalized = _finalize_compact_group(
             engine_name=self.engine_name,
             group=group,
             parsed=parsed,
             translate_compact_fn=self._translate_group_compact,
             translate_single_fn=self._translate_single,
         )
+        return [fix_glued_punctuation(item) for item in finalized]
 
     def _translate_group(self, group: list[str]) -> list[str]:
+        if len(group) == 1 and getattr(self, "_qa_feedback_map", None):
+            return [self._translate_single(group[0])]
         if getattr(self, "compact_format", False) and not any("[[" in txt for txt in group):
             return self._translate_group_compact(group)
 
@@ -552,12 +581,15 @@ class OllamaTranslator(BaseTranslator):
         prompt_lines = [f'<seg id="{i}">{txt}</seg>' for i, txt in enumerate(group)]
         user_prompt = f"{context_block}" + "\n".join(prompt_lines)
         system_prompt = self._build_system_prompt(single=False, batch_texts=group)
+        qa_block = _format_qa_feedback_block(self, group, mode="xml")
+        if qa_block:
+            system_prompt = f"{system_prompt}\n\n{qa_block}"
 
         parsed: dict[int, str] = {}
         try:
             raw = self._call_chat(system_prompt, user_prompt)
             cleaned = _strip_code_fences(raw)
-            for match in re.finditer(r'<seg\s+id=[\"\']?(\d+)[\"\']?\s*>([\s\S]*?)</seg>', cleaned):
+            for match in _XML_SEG_RE.finditer(cleaned):
                 seg_id = int(match.group(1))
                 if 0 <= seg_id < len(group):
                     parsed[seg_id] = match.group(2).strip()
@@ -576,7 +608,7 @@ class OllamaTranslator(BaseTranslator):
         output: list[str] = []
         for idx, original in enumerate(group):
             if idx in parsed and parsed[idx]:
-                output.append(parsed[idx])
+                output.append(fix_glued_punctuation(parsed[idx]))
             else:
                 output.append(self._translate_single(original))
         return output
@@ -755,6 +787,9 @@ class OpenAICompatibleTranslator(BaseTranslator):
         with _REASONING_LOCK:
             self._reasoning_supported = self._reasoning_key not in _UNSUPPORTED_REASONING_MODELS
         self._usage_lock = threading.Lock()
+        self._rate_limit_lock = threading.Lock()
+        self._rate_limit_gate = threading.Lock()
+        self._last_429_ts: float = 0.0
         self.usage_stats: dict[str, int] = {
             "prompt_tokens": 0,
             "completion_tokens": 0,
@@ -904,12 +939,23 @@ class OpenAICompatibleTranslator(BaseTranslator):
         net_attempts = 0
         other_attempts = 0
 
+        def _in_rate_limit_cooldown() -> bool:
+            if self.workers <= 1:
+                return False
+            with self._rate_limit_lock:
+                return self._last_429_ts > 0.0 and (time.monotonic() - self._last_429_ts) < 60.0
+
         while True:
             if cancel_check and cancel_check():
                 raise TranslationCancelled("Tradução cancelada pelo usuário.")
             try:
                 t0 = time.monotonic()
-                resp = _http_post(sess, url, **post_kwargs)
+                if _in_rate_limit_cooldown():
+                    with self._rate_limit_gate:
+                        t0 = time.monotonic()
+                        resp = _http_post(sess, url, **post_kwargs)
+                else:
+                    resp = _http_post(sess, url, **post_kwargs)
                 status = getattr(resp, "status_code", 200)
 
                 if status == 400 and "reasoning_effort" in payload:
@@ -927,6 +973,8 @@ class OpenAICompatibleTranslator(BaseTranslator):
 
                 if status == 429:
                     rate_attempts += 1
+                    with self._rate_limit_lock:
+                        self._last_429_ts = time.monotonic()
                     parsed_delay = _parse_retry_delay(resp)
                     _close_resp(resp)
                     if rate_attempts > 6:
@@ -956,11 +1004,11 @@ class OpenAICompatibleTranslator(BaseTranslator):
                         )
                         _log_event(msg)
                         raise RuntimeError(msg)
-                    delay = (
-                        parsed_delay
-                        if parsed_delay is not None
-                        else min(45.0, 5.0 * (2 ** (server_attempts - 1)))
-                    )
+                    if status == 503:
+                        fallback_delay = min(45.0, 5.0 * (2 ** (server_attempts - 1)))
+                    else:
+                        fallback_delay = min(30.0, 2.0 * (2 ** (server_attempts - 1)))
+                    delay = parsed_delay if parsed_delay is not None else fallback_delay
                     _log_event(
                         f"[{self.engine_name}] Erro temporário do servidor (HTTP {status}, tentativa {server_attempts}/5). "
                         f"Aguardando {delay:.1f}s..."
@@ -986,7 +1034,7 @@ class OpenAICompatibleTranslator(BaseTranslator):
                     msg = f"[{self.engine_name}] Não foi possível conectar a {url} após 3 tentativas: {exc}"
                     _log_event(msg)
                     raise RuntimeError(msg) from exc
-                wait_s = 2.0 * net_attempts
+                wait_s = 1.5 * net_attempts
                 _log_event(
                     f"[{self.engine_name}] Falha de conexão ({net_attempts}/3): {exc}. Tentando novamente em {wait_s:.0f}s..."
                 )
@@ -1030,17 +1078,20 @@ class OpenAICompatibleTranslator(BaseTranslator):
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> str:
         system_prompt = self._build_system_prompt(single=True, batch_texts=[text])
+        qa_block = _format_qa_feedback_block(self, [text], mode="single")
+        if qa_block:
+            system_prompt = f"{system_prompt}\n\n{qa_block}"
         for attempt in range(3):
             if cancel_check and cancel_check():
                 raise TranslationCancelled("Tradução cancelada pelo usuário.")
             try:
                 raw = self._call_chat(system_prompt, text, cancel_check=cancel_check)
                 cleaned = _strip_code_fences(raw)
-                seg_match = re.match(r"^<seg\s+id=[\"']?\d+[\"']?\s*>([\s\S]*?)</seg>$", cleaned)
+                seg_match = _SINGLE_SEG_RE.match(cleaned)
                 if seg_match:
                     cleaned = seg_match.group(1)
                 if cleaned:
-                    return cleaned
+                    return fix_glued_punctuation(cleaned)
             except (TranslationCancelled, RuntimeError):
                 raise
             except Exception:
@@ -1059,6 +1110,9 @@ class OpenAICompatibleTranslator(BaseTranslator):
         prompt_lines = [f"[[{i}]] {txt}" for i, txt in enumerate(group)]
         user_prompt = f"{context_block}" + "\n".join(prompt_lines)
         system_prompt = self._build_system_prompt(single=False, batch_texts=group, compact=True)
+        qa_block = _format_qa_feedback_block(self, group, mode="compact")
+        if qa_block:
+            system_prompt = f"{system_prompt}\n\n{qa_block}"
 
         parsed: dict[int, str] = {}
         try:
@@ -1078,13 +1132,14 @@ class OpenAICompatibleTranslator(BaseTranslator):
             _log_event(f"[{self.engine_name}] Erro no formato compacto: {exc}")
             parsed = {}
 
-        return _finalize_compact_group(
+        finalized = _finalize_compact_group(
             engine_name=self.engine_name,
             group=group,
             parsed=parsed,
             translate_compact_fn=lambda sub: self._translate_group_compact(sub, cancel_check=cancel_check),
             translate_single_fn=lambda item: self._translate_single(item, cancel_check=cancel_check),
         )
+        return [fix_glued_punctuation(item) for item in finalized]
 
     def _call_chat_stream(
         self,
@@ -1125,7 +1180,7 @@ class OpenAICompatibleTranslator(BaseTranslator):
                 _emit_from_matches(content, m_all, len(m_all), -1)
             return content
 
-        accumulated = ""
+        accumulated_chunks: list[str] = []
         non_sse_lines: list[str] = []
         saw_sse = False
         warned_length = False
@@ -1159,12 +1214,13 @@ class OpenAICompatibleTranslator(BaseTranslator):
                             )
                         delta = (first_choice.get("delta") or {}).get("content", "")
                         if delta:
-                            accumulated += delta
-                            if on_segment:
-                                m_all = _find_compact_markers(accumulated)
+                            accumulated_chunks.append(delta)
+                            if on_segment and "]" in delta:
+                                cur_text = "".join(accumulated_chunks)
+                                m_all = _find_compact_markers(cur_text)
                                 if len(m_all) > 1:
                                     last_emitted_idx = _emit_from_matches(
-                                        accumulated, m_all, len(m_all) - 1, last_emitted_idx
+                                        cur_text, m_all, len(m_all) - 1, last_emitted_idx
                                     )
                     except Exception:
                         pass
@@ -1178,6 +1234,7 @@ class OpenAICompatibleTranslator(BaseTranslator):
                 except Exception:
                     pass
 
+        accumulated = "".join(accumulated_chunks)
         if not saw_sse and non_sse_lines:
             try:
                 data = json.loads("\n".join(non_sse_lines))
@@ -1201,6 +1258,8 @@ class OpenAICompatibleTranslator(BaseTranslator):
         cancel_check: Optional[Callable[[], bool]] = None,
         on_segment: Optional[Callable[[int, str], None]] = None,
     ) -> list[str]:
+        if len(group) == 1 and getattr(self, "_qa_feedback_map", None):
+            return [self._translate_single(group[0], cancel_check=cancel_check)]
         if getattr(self, "compact_format", False) and not any("[[" in txt for txt in group):
             return self._translate_group_compact(
                 group,
@@ -1212,12 +1271,15 @@ class OpenAICompatibleTranslator(BaseTranslator):
         prompt_lines = [f'<seg id="{i}">{txt}</seg>' for i, txt in enumerate(group)]
         user_prompt = f"{context_block}" + "\n".join(prompt_lines)
         system_prompt = self._build_system_prompt(single=False, batch_texts=group)
+        qa_block = _format_qa_feedback_block(self, group, mode="xml")
+        if qa_block:
+            system_prompt = f"{system_prompt}\n\n{qa_block}"
 
         parsed: dict[int, str] = {}
         try:
             raw = self._call_chat(system_prompt, user_prompt, cancel_check=cancel_check)
             cleaned = _strip_code_fences(raw)
-            for match in re.finditer(r'<seg\s+id=[\"\']?(\d+)[\"\']?\s*>([\s\S]*?)</seg>', cleaned):
+            for match in _XML_SEG_RE.finditer(cleaned):
                 seg_id = int(match.group(1))
                 if 0 <= seg_id < len(group):
                     parsed[seg_id] = match.group(2).strip()
@@ -1236,7 +1298,7 @@ class OpenAICompatibleTranslator(BaseTranslator):
         output: list[str] = []
         for idx, original in enumerate(group):
             if idx in parsed and parsed[idx]:
-                output.append(parsed[idx])
+                output.append(fix_glued_punctuation(parsed[idx]))
             else:
                 output.append(self._translate_single(original, cancel_check=cancel_check))
         return output
@@ -1349,7 +1411,7 @@ class GoogleBatchTranslator(BaseTranslator):
     """Free Google Translate engine via dual endpoint (batchexecute RPC + GTX) with rate-control."""
 
     engine_name = "google"
-    preferred_group_size = 300
+    preferred_group_size = 320
     BATCHEXECUTE_URLS = (
         "https://translate.google.com/_/TranslateWebserverUi/data/batchexecute",
         "https://translate.google.com.br/_/TranslateWebserverUi/data/batchexecute",
@@ -1448,6 +1510,10 @@ class GoogleBatchTranslator(BaseTranslator):
         "esta": "este", "essa": "esse", "aquela": "aquele",
     }
 
+    _PTBR_M_TO_F_ALT = "|".join(sorted(_PTBR_M_TO_F.keys(), key=len, reverse=True))
+    _PTBR_F_TO_M_ALT = "|".join(sorted(_PTBR_F_TO_M.keys(), key=len, reverse=True))
+    _PTBR_DET_RE_CACHE: dict[tuple[str, str], re.Pattern] = {}
+
     @classmethod
     def _apply_ptbr_gender_agreement(
         cls,
@@ -1461,11 +1527,15 @@ class GoogleBatchTranslator(BaseTranslator):
         if not mapping:
             return re.sub(token_pattern, target_term, text, flags=re.IGNORECASE)
 
-        words_alt = "|".join(sorted(mapping.keys(), key=len, reverse=True))
-        det_re = re.compile(
-            rf"(?<![A-Za-zÀ-ÖØ-öø-ÿ])({words_alt})(\s+){token_pattern}",
-            flags=re.IGNORECASE,
-        )
+        cache_key = (gender, token_pattern)
+        det_re = cls._PTBR_DET_RE_CACHE.get(cache_key)
+        if det_re is None:
+            words_alt = cls._PTBR_M_TO_F_ALT if gender == "f" else cls._PTBR_F_TO_M_ALT
+            det_re = re.compile(
+                rf"(?<![A-Za-zÀ-ÖØ-öø-ÿ])({words_alt})(\s+){token_pattern}",
+                flags=re.IGNORECASE,
+            )
+            cls._PTBR_DET_RE_CACHE[cache_key] = det_re
 
         def _fix_det(match: re.Match) -> str:
             det = match.group(1)
@@ -1568,14 +1638,75 @@ class GoogleBatchTranslator(BaseTranslator):
         self.src_code = self._normalize_lang(source_lang, default="auto")
         self.tgt_code = self._normalize_lang(target_lang, default="pt")
         self._thread_local = threading.local()
+        self._compiled_glossary_sig: Any = None
+        self._compiled_keep: list[tuple[int, str, str, re.Pattern, re.Pattern]] = []
+        self._compiled_translate: list[tuple[int, GlossaryEntry, str, re.Pattern, re.Pattern, str]] = []
+
+    def _get_compiled_glossary(
+        self,
+    ) -> tuple[
+        list[tuple[int, str, str, re.Pattern, re.Pattern]],
+        list[tuple[int, GlossaryEntry, str, re.Pattern, re.Pattern, str]],
+    ]:
+        entries = self.glossary_obj.entries if self.glossary_obj else []
+        if not entries:
+            return [], []
+        sig = tuple((e.source, e.target, e.strategy, e.gender) for e in entries)
+        if self._compiled_glossary_sig == sig:
+            return self._compiled_keep, self._compiled_translate
+
+        keep_sorted = sorted(
+            (e for e in entries if e.strategy == "keep" and e.source),
+            key=lambda e: len(e.source),
+            reverse=True,
+        )
+        compiled_keep = [
+            (
+                idx,
+                e.source,
+                e.source.lower(),
+                re.compile(r"\b" + re.escape(e.source) + r"\b", re.IGNORECASE),
+                re.compile(r"⟦\s*ZQX\s*" + str(idx) + r"\s*⟧", re.IGNORECASE),
+            )
+            for idx, e in enumerate(keep_sorted)
+        ]
+
+        trans_sorted = sorted(
+            (
+                e
+                for e in entries
+                if e.strategy in ("translate", "adapt")
+                and e.source
+                and e.target
+                and e.source.lower() != e.target.lower()
+            ),
+            key=lambda e: len(e.source),
+            reverse=True,
+        )
+        compiled_trans = []
+        for idx, e in enumerate(trans_sorted):
+            tok_pat = r"⟦\s*ZQY\s*" + str(idx) + r"\s*⟧"
+            compiled_trans.append(
+                (
+                    idx,
+                    e,
+                    e.source.lower(),
+                    self._term_pattern(e.source),
+                    re.compile(tok_pat, re.IGNORECASE),
+                    tok_pat,
+                )
+            )
+
+        self._compiled_keep = compiled_keep
+        self._compiled_translate = compiled_trans
+        self._compiled_glossary_sig = sig
+        return compiled_keep, compiled_trans
 
     def _get_session(self) -> requests.Session:
         sess = getattr(self._thread_local, "session", None)
         if sess is None:
-            sess = requests.Session()
-            adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12)
-            sess.mount("https://", adapter)
-            sess.mount("http://", adapter)
+            sess = _make_session(pool_size=max(12, self.MAX_WORKERS * 3))
+            sess.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
             self._thread_local.session = sess
         return sess
 
@@ -1632,7 +1763,6 @@ class GoogleBatchTranslator(BaseTranslator):
         resp = sess.post(
             url,
             data={"f.req": outer_req},
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
             timeout=15,
         )
         if resp.status_code == 429:
@@ -1694,15 +1824,16 @@ class GoogleBatchTranslator(BaseTranslator):
                     self._record_success()
                     return translated
             except requests.HTTPError as exc:
-                if exc.response is not None and exc.response.status_code == 429:
+                is_429 = exc.response is not None and exc.response.status_code == 429
+                if is_429:
                     self._record_429()
                 _log_event(f"[google:{name}] tentativa {attempt + 1}/4 falhou ({exc.__class__.__name__}: {exc})")
                 if attempt < len(transports) - 1:
-                    time.sleep(1.2 * (attempt + 1))
+                    time.sleep((1.2 if is_429 else 0.4) * (attempt + 1))
             except Exception as exc:
                 _log_event(f"[google:{name}] tentativa {attempt + 1}/4 falhou ({exc.__class__.__name__}: {exc})")
                 if attempt < len(transports) - 1:
-                    time.sleep(1.2 * (attempt + 1))
+                    time.sleep(0.4 * (attempt + 1))
         _log_event(f"[google] todas as tentativas falharam para lote de {len(payload)} chars; mantendo texto original sem cachear.")
         return payload
 
@@ -1715,33 +1846,39 @@ class GoogleBatchTranslator(BaseTranslator):
         if cancel_check and cancel_check():
             raise TranslationCancelled("Tradução cancelada pelo usuário.")
 
-        # Identify glossary entries
-        keep_entries = (
-            [e for e in self.glossary_obj.entries if e.strategy == "keep"]
-            if (allow_protection and self.glossary_obj)
-            else []
-        )
-        translate_entries = (
-            [e for e in self.glossary_obj.entries if e.strategy in ("translate", "adapt")]
-            if self.glossary_obj
-            else []
-        )
+        compiled_keep, compiled_trans = self._get_compiled_glossary()
+        active_keep = compiled_keep if allow_protection else []
+        active_trans_protect = compiled_trans if allow_protection else []
+        has_glossary = bool(active_keep or compiled_trans)
 
-        # Apply token protection to keep and translate/adapt entries
+        # Apply token protection to keep and translate/adapt entries using precompiled patterns
         protected_group: list[str] = []
-        keep_maps: list[dict[int, str]] = []
-        trans_maps: list[dict[int, GlossaryEntry]] = []
-        for s in group:
-            p_text = s
-            k_map: dict[int, str] = {}
-            t_map: dict[int, GlossaryEntry] = {}
-            if keep_entries:
-                p_text, k_map = self._protect_keep_terms(p_text, keep_entries)
-            if allow_protection and translate_entries:
-                p_text, t_map = self._protect_translate_terms(p_text, translate_entries)
-            protected_group.append(p_text)
-            keep_maps.append(k_map)
-            trans_maps.append(t_map)
+        keep_maps: list[list[tuple[str, re.Pattern]]] = []
+        trans_maps: list[list[tuple[GlossaryEntry, re.Pattern, str]]] = []
+        if has_glossary:
+            for s in group:
+                p_text = s
+                k_list: list[tuple[str, re.Pattern]] = []
+                t_list: list[tuple[GlossaryEntry, re.Pattern, str]] = []
+                if active_keep:
+                    p_low = p_text.lower()
+                    for idx, src_term, src_low, prot_re, rest_re in active_keep:
+                        if src_low in p_low and prot_re.search(p_text):
+                            p_text = prot_re.sub(f"⟦ZQX{idx}⟧", p_text)
+                            p_low = p_text.lower()
+                            k_list.append((src_term, rest_re))
+                if active_trans_protect:
+                    p_low = p_text.lower()
+                    for idx, entry, src_low, prot_re, rest_re, tok_pat in active_trans_protect:
+                        if src_low in p_low and prot_re.search(p_text):
+                            p_text = prot_re.sub(f"⟦ZQY{idx}⟧", p_text)
+                            p_low = p_text.lower()
+                            t_list.append((entry, rest_re, tok_pat))
+                protected_group.append(p_text)
+                keep_maps.append(k_list)
+                trans_maps.append(t_list)
+        else:
+            protected_group = list(group)
 
         if len(group) == 1:
             raw_res = [self._request_google(protected_group[0])]
@@ -1751,7 +1888,7 @@ class GoogleBatchTranslator(BaseTranslator):
             if translated == joined:
                 raw_res = list(protected_group)
             else:
-                parts = re.split(r"\s*\[\[\[\s*987\s*\]\]\]\s*", translated)
+                parts = _GOOGLE_DELIM_SPLIT_RE.split(translated)
                 if len(parts) == len(group):
                     raw_res = [p.strip() if p.strip() else orig for p, orig in zip(parts, protected_group)]
                 else:
@@ -1762,49 +1899,67 @@ class GoogleBatchTranslator(BaseTranslator):
                         group[mid:], cancel_check=cancel_check, allow_protection=allow_protection
                     )
 
+        if not has_glossary:
+            return [
+                normalize_quotes_like_source(orig_text, fix_glued_punctuation(seg_res))
+                if (seg_res and seg_res != orig_text)
+                else seg_res
+                for orig_text, seg_res in zip(group, raw_res)
+            ]
+
         # Restore translate tokens BEFORE keep tokens so translate sub-words can NEVER clobber keep names
-        effective_translate = sorted(
-            (e for e in translate_entries if e.source and e.target and e.source.lower() != e.target.lower()),
-            key=lambda e: len(e.source),
-            reverse=True,
-        )
         final_group: list[str] = []
         for i, text in enumerate(raw_res):
-            k_map = keep_maps[i]
-            t_map = trans_maps[i]
+            k_list = keep_maps[i]
+            t_list = trans_maps[i]
             orig_text = group[i]
             seg_res = text
             lost_token = False
 
-            if k_map:
-                for idx in k_map:
-                    if not re.search(r"⟦\s*ZQX\s*" + str(idx) + r"\s*⟧", seg_res, flags=re.IGNORECASE):
+            if k_list:
+                for _src_term, rest_re in k_list:
+                    if not rest_re.search(seg_res):
                         lost_token = True
                         break
-            if t_map and not lost_token:
-                seg_res, trans_ok = self._restore_translate_tokens(seg_res, t_map)
-                if not trans_ok:
-                    lost_token = True
+            if t_list and not lost_token:
+                for entry, rest_re, tok_pat in t_list:
+                    if rest_re.search(seg_res):
+                        if self.tgt_code == "pt" and entry.gender in ("m", "f"):
+                            seg_res = self._apply_ptbr_gender_agreement(seg_res, tok_pat, entry.target, entry.gender)
+                        else:
+                            seg_res = rest_re.sub(entry.target, seg_res)
+                    else:
+                        lost_token = True
+                        break
 
             if lost_token:
                 _log_event("[google:glossary] Token de proteção perdido no segmento. Retraduzindo sem proteção...")
                 seg_res = self._request_google(orig_text)
-                temp_k_map: dict[int, str] = {}
-                if keep_entries:
-                    seg_res, temp_k_map = self._protect_keep_terms(seg_res, keep_entries)
-                for entry in effective_translate:
-                    pat = self._term_pattern(entry.source)
-                    if pat.search(seg_res):
-                        seg_res = pat.sub(entry.target, seg_res)
-                if temp_k_map:
-                    seg_res, _ = self._restore_keep_tokens(seg_res, temp_k_map)
+                temp_k_list: list[tuple[str, re.Pattern]] = []
+                if active_keep:
+                    seg_low = seg_res.lower()
+                    for idx, src_term, src_low, prot_re, rest_re in active_keep:
+                        if src_low in seg_low and prot_re.search(seg_res):
+                            seg_res = prot_re.sub(f"⟦ZQX{idx}⟧", seg_res)
+                            seg_low = seg_res.lower()
+                            temp_k_list.append((src_term, rest_re))
+                if compiled_trans:
+                    seg_low = seg_res.lower()
+                    for _idx, entry, src_low, prot_re, _rest_re, _tok_pat in compiled_trans:
+                        if src_low in seg_low and prot_re.search(seg_res):
+                            seg_res = prot_re.sub(entry.target, seg_res)
+                            seg_low = seg_res.lower()
+                for src_term, rest_re in temp_k_list:
+                    seg_res = rest_re.sub(src_term, seg_res)
             else:
-                for entry in effective_translate:
-                    pat = self._term_pattern(entry.source)
-                    if pat.search(seg_res):
-                        seg_res = pat.sub(entry.target, seg_res)
-                if k_map:
-                    seg_res, _ = self._restore_keep_tokens(seg_res, k_map)
+                if compiled_trans:
+                    seg_low = seg_res.lower()
+                    for _idx, entry, src_low, prot_re, _rest_re, _tok_pat in compiled_trans:
+                        if src_low in seg_low and prot_re.search(seg_res):
+                            seg_res = prot_re.sub(entry.target, seg_res)
+                            seg_low = seg_res.lower()
+                for src_term, rest_re in k_list:
+                    seg_res = rest_re.sub(src_term, seg_res)
 
             if seg_res and seg_res != orig_text:
                 seg_res = fix_glued_punctuation(seg_res)
@@ -1919,8 +2074,8 @@ class HybridTranslator(BaseTranslator):
         )
         self.reviewer_model = self.reviewer.model
         self.preferred_group_size = max(
-            48,
-            self.reviewer.max_batch_items * max(1, self.reviewer.workers),
+            64,
+            self.reviewer.max_batch_items * max(1, self.reviewer.workers) * 2,
         )
 
     @property
@@ -1948,12 +2103,10 @@ class HybridTranslator(BaseTranslator):
             )
 
         return (
-            "You are an expert literary translation editor and proofreader. "
-            "You receive pairs of source sentences (<src>) and draft machine translations (<draft>). "
-            f"Polish and refine the draft translation into natural, fluent {self.target_lang} with minimal edits, "
-            "fixing unnatural phrasing and grammatical agreement while strictly preserving glossary terms "
-            "and all placeholder tags like <t0>, </t0>, <br0/>.\n"
-            'Return ONLY <seg id="N">revised text</seg> blocks for each segment. No markdown code fences.'
+            "You are a literary translation editor. Refine each <draft> translation of <src> into natural, "
+            f"fluent {self.target_lang} with minimal edits, fixing phrasing and agreement while preserving "
+            "glossary terms and inline tags (<t0>, </t0>, <br0/>).\n"
+            'Output ONLY <seg id="N">revised text</seg> blocks. No markdown fences.'
             f"{glossary_block}"
         )
 
@@ -1969,13 +2122,17 @@ class HybridTranslator(BaseTranslator):
             for i, (src, draft) in enumerate(group)
         ]
         user_prompt = f"{context_block}" + "\n".join(prompt_lines)
-        system_prompt = self._build_review_system_prompt([src for src, _ in group])
+        src_items = [src for src, _ in group]
+        system_prompt = self._build_review_system_prompt(src_items)
+        qa_block = _format_qa_feedback_block(self, src_items, mode="xml")
+        if qa_block:
+            system_prompt = f"{system_prompt}\n\n{qa_block}"
 
         parsed: dict[int, str] = {}
         try:
             raw = self.reviewer._call_chat(system_prompt, user_prompt, cancel_check=cancel_check)
             clean = _strip_code_fences(raw)
-            for match in re.finditer(r'<seg\s+id=[\"\']?(\d+)[\"\']?\s*>([\s\S]*?)</seg>', clean):
+            for match in _XML_SEG_RE.finditer(clean):
                 idx = int(match.group(1))
                 if 0 <= idx < len(group):
                     parsed[idx] = match.group(2).strip()
@@ -1994,7 +2151,7 @@ class HybridTranslator(BaseTranslator):
         fallback_indices: set[int] = set()
         for i, (_src, draft) in enumerate(group):
             if i in parsed and parsed[i]:
-                output.append(parsed[i])
+                output.append(fix_glued_punctuation(parsed[i]))
             else:
                 output.append(draft)
                 fallback_indices.add(i)
@@ -2010,8 +2167,8 @@ class HybridTranslator(BaseTranslator):
         drafts = self.google.translate_batch(items, cancel_check=cancel_check)
 
         pairs = list(zip(items, drafts))
-        max_items = max(1, min(24, getattr(self.reviewer, "max_batch_items", 16)))
-        max_chars = max(800, int(getattr(self.reviewer, "max_batch_chars", 2800) // 2))
+        max_items = max(1, min(32, getattr(self.reviewer, "max_batch_items", 16)))
+        max_chars = max(800, int(getattr(self.reviewer, "max_batch_chars", 2800) * 0.75))
 
         sub_batches: list[list[tuple[str, str]]] = []
         current_chunk: list[tuple[str, str]] = []

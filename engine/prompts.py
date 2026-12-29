@@ -10,6 +10,8 @@ from glossary import Glossary
 
 _COMPACT_LINE_MARKER_RE = re.compile(r"(?:^|[\r\n])[ \t]*\[\[(\d+)\]\][ \t]*")
 _COMPACT_ANY_MARKER_RE = re.compile(r"\[\[(\d+)\]\][ \t]*")
+_CODE_FENCE_OPEN_RE = re.compile(r"^```[a-zA-Z0-9_-]*\s*\n?")
+_CODE_FENCE_CLOSE_RE = re.compile(r"\n?```\s*$")
 
 # lowercase letter (or closing quote/bracket) + sentence punctuation glued to the next sentence.
 _GLUED_SENTENCE_RE = re.compile(r"(?<=[a-zà-öø-ÿ0-9\)\]”’])([.!?…]+[”’\"]?)(?=[A-ZÀ-ÖØ-Þ“‘¿¡])")
@@ -17,17 +19,24 @@ _GLUED_COMMA_RE = re.compile(r"(?<=[a-zà-öø-ÿ])([,;])(?=[A-Za-zÀ-ÖØ-öø-
 
 
 def _split_outer_whitespace(text: str) -> tuple[str, str, str]:
-    match = re.match(r"^(\s*)([\s\S]*?)(\s*)$", text)
-    if not match:
-        return "", text, ""
-    return match.group(1), match.group(2), match.group(3)
+    if not text:
+        return "", "", ""
+    lstripped = text.lstrip()
+    if not lstripped:
+        return text, "", ""
+    lead_len = len(text) - len(lstripped)
+    core = lstripped.rstrip()
+    trail_len = len(lstripped) - len(core)
+    lead = text[:lead_len] if lead_len else ""
+    trail = text[len(text) - trail_len :] if trail_len else ""
+    return lead, core, trail
 
 
 def _strip_code_fences(text: str) -> str:
     cleaned = text.strip()
     if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*\n?", "", cleaned)
-        cleaned = re.sub(r"\n?```\s*$", "", cleaned)
+        cleaned = _CODE_FENCE_OPEN_RE.sub("", cleaned)
+        cleaned = _CODE_FENCE_CLOSE_RE.sub("", cleaned)
     return cleaned.strip()
 
 
@@ -219,4 +228,51 @@ def _format_context_block(translator: Any, first_item: str) -> str:
         "[Contexto anterior imediato - NÃO traduzir, apenas referência de continuidade:]\n"
         + "\n".join(ctx_lines)
         + "\n\n[Segmentos a traduzir agora:]\n"
+    )
+
+
+def _format_qa_feedback_block(
+    translator: Any,
+    group: list[str],
+    *,
+    mode: str = "compact",
+) -> str:
+    """Build explicit QA correction instructions to append to system_prompt during surgical QA retries."""
+    fb_map = getattr(translator, "_qa_feedback_map", None)
+    if not fb_map or not group:
+        return ""
+
+    if mode == "single":
+        info = fb_map.get(group[0])
+        issues = (info or {}).get("issues") or []
+        if not issues:
+            return ""
+        lines = [
+            "[QA CORRECTION MODE — The previous translation FAILED automated quality checks. "
+            "You MUST fix EVERY listed issue below while keeping natural literary translation "
+            "and returning ONLY the corrected translated text:]",
+            f"- Issues to fix: {'; '.join(issues)}",
+        ]
+        prev_dst = ((info or {}).get("previous_dst") or "").strip()
+        if prev_dst:
+            lines.append(f"- Previous rejected translation (do NOT repeat its errors): {prev_dst[:600]}")
+        return "\n".join(lines)
+
+    item_lines: list[str] = []
+    for i, item in enumerate(group):
+        info = fb_map.get(item)
+        issues = (info or {}).get("issues") or []
+        if not issues:
+            continue
+        label = f"[[{i}]]" if mode == "compact" else f'<seg id="{i}">'
+        item_lines.append(f"- Segment {label}: {'; '.join(issues)}")
+
+    if not item_lines:
+        return ""
+
+    return (
+        "[QA CORRECTION MODE — You are retranslating segments that FAILED automated quality checks. "
+        "For each listed segment below, you MUST fix ALL reported issues strictly "
+        "(glossary terms, inline tags, completeness):]\n"
+        + "\n".join(item_lines)
     )

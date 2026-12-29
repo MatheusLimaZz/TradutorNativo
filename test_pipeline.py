@@ -2659,6 +2659,694 @@ class BookTranslatorTests(unittest.TestCase):
         beyonders = next(e for e in cleaned if e.source == "Beyonders")
         self.assertEqual(beyonders.strategy, "keep")
 
+    def test_should_cache_and_qa_allow_foreign_addresses_and_homoglyph_watermarks(self) -> None:
+        """Foreign proper-noun addresses and homoglyph watermarks are cached and ignored by QA, while untranslated English is rejected."""
+        from translator_engine import _should_cache
+
+        for legit in (
+            "Quartier de la Republic, Rue Richelieu.",
+            "Voisin Sanson! freewebnovel.cσ๓",
+            "Avenue du Marché, Trier.",
+        ):
+            self.assertTrue(_should_cache(legit, legit), f"Should cache legitimate identical text: {legit!r}")
+            self.assertEqual(check_segment(legit, legit), [], f"QA should ignore legitimate identical text: {legit!r}")
+
+        for untranslated in (
+            "This long English sentence was not translated because of rate limit.",
+            "Chapter One: The Dark Tower",
+            "First Alphabetical But Second In Spine",
+        ):
+            self.assertFalse(_should_cache(untranslated, untranslated), f"Must NOT cache untranslated text: {untranslated!r}")
+            issues = check_segment(untranslated, untranslated)
+            self.assertTrue(any("idêntico" in iss.lower() for iss in issues), f"QA must flag untranslated text: {untranslated!r}")
+
+    def test_qa_case_aware_keep_and_longest_span_suppression(self) -> None:
+        """Capitalized keep terms ignore lowercase common nouns, and longer glossary terms suppress sub-word conflicts/duplicates."""
+        g = Glossary(entries=[
+            GlossaryEntry(source="Howl", target="Howl", strategy="keep"),
+            GlossaryEntry(source="Hidden Blade", target="Hidden Blade", strategy="keep"),
+            GlossaryEntry(source="Hidden", target="Oculto", strategy="translate"),
+            GlossaryEntry(source="Blade", target="Lâmina", strategy="translate"),
+            GlossaryEntry(source="Resurrection Island", target="Ilha da Ressurreição", strategy="translate"),
+            GlossaryEntry(source="Resurrection", target="Ressurreição", strategy="translate"),
+            GlossaryEntry(source="Island", target="Ilha", strategy="translate"),
+        ])
+
+        # Lowercase 'howl' translated to 'uivo' must NOT trigger keep term 'Howl'
+        self.assertEqual(
+            check_segment("Just then, a wretched howl echoed in the dark.", "Nesse momento, um uivo miserável ecoou no escuro.", glossary=g),
+            [],
+        )
+        # Capitalized 'Howl' missing from translation MUST trigger keep term 'Howl'
+        howl_issues = check_segment("Howl entered the hall quietly.", "Uivo entrou no salão em silêncio.", glossary=g)
+        self.assertTrue(any("Howl" in i for i in howl_issues))
+
+        # Keep term 'Hidden Blade' suppresses sub-words 'Hidden' and 'Blade'
+        self.assertEqual(
+            check_segment("Hidden Blade waited in the shadows.", "Hidden Blade esperou nas sombras.", glossary=g),
+            [],
+        )
+
+        # 'Resurrection Island' left untranslated emits a single issue (not 3 duplicated with Resurrection/Island)
+        island_issues = check_segment(
+            "The visitor from Resurrection Island disappeared.",
+            "O visitante de Resurrection Island desapareceu.",
+            glossary=g,
+        )
+        self.assertEqual(len(island_issues), 1)
+        self.assertIn("Resurrection Island", island_issues[0])
+
+    def test_qa_retranslate_worker_injects_feedback_disables_context_and_micro_retries(self) -> None:
+        """QARetranslateWorker disables context, caps batch size, injects QA errors into system prompt, fixes glued punctuation, and auto-retries stubborn segments 1-by-1."""
+        import native_app
+        from epub_processor import translate_epub
+
+        src_epub = os.path.join(self.tmpdir, "qa_llm_src.epub")
+        out_epub = os.path.join(self.tmpdir, "qa_llm_out.epub")
+        create_sample_epub(src_epub)
+
+        g = Glossary(entries=[
+            GlossaryEntry(source="Awakening", target="Despertar", strategy="translate"),
+            GlossaryEntry(source="Journey", target="Jornada", strategy="translate"),
+        ])
+        profile = ProviderProfile(
+            id="qa_cloud_test",
+            name="QA Cloud Test",
+            base_url="https://api.example.com/v1",
+            model="test-flash",
+            cache_namespace="openai:qa-test",
+            workers=1,
+            max_batch_chars=12000,
+            max_batch_items=50,
+            compact_format=True,
+        )
+
+        # Populate initial cache via Mock-like response
+        base_tr = OpenAICompatibleTranslator(
+            base_url=profile.base_url,
+            model=profile.model,
+            cache_namespace=profile.cache_namespace,
+            max_batch_items=50,
+            max_batch_chars=12000,
+            compact_format=True,
+            glossary=g,
+            cache=self.cache,
+            use_context=True,
+        )
+
+        seg1 = "Chapter 1: Awakening"
+        seg2 = "Chapter 2: Journey"
+        k1 = base_tr.cache_key_for(seg1)
+        k2 = base_tr.cache_key_for(seg2)
+        self.cache.set(k1, seg1, "Capítulo 1: Awakening")
+        self.cache.set(k2, seg2, "Capítulo 2: Journey")
+
+        captured_calls: list[dict] = []
+
+        class FakeResp:
+            status_code = 200
+            headers: dict = {}
+
+            def __init__(self, content: str) -> None:
+                self._content = content
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return {
+                    "choices": [{"message": {"content": self._content}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+                }
+
+        def fake_post(url, headers=None, json=None, timeout=None, stream=False):
+            sys_prompt = json["messages"][0]["content"]
+            usr_prompt = json["messages"][1]["content"]
+            captured_calls.append({"sys": sys_prompt, "usr": usr_prompt})
+            # Pass 1 (batched compact): fix seg1 (with glued punctuation to test auto-fix), deliberately keep seg2 untranslated to trigger Pass 2
+            if "[[0]]" in usr_prompt:
+                return FakeResp("[[0]] Capítulo 1: Despertar.Fim\n[[1]] Capítulo 2: Journey")
+            # Pass 2 (1-by-1 single retry): fix seg2 properly
+            return FakeResp("Capítulo 2: Jornada")
+
+        problematic = [
+            {
+                "cache_key": k1,
+                "src": seg1,
+                "dst": "Capítulo 1: Awakening",
+                "issues": ["Termo do glossário não traduzido: 'Awakening' (esperado: 'Despertar')."],
+            },
+            {
+                "cache_key": k2,
+                "src": seg2,
+                "dst": "Capítulo 2: Journey",
+                "issues": ["Termo do glossário não traduzido: 'Journey' (esperado: 'Jornada')."],
+            },
+        ]
+        settings = {
+            "engine": "openai_compat",
+            "provider_profile": profile,
+            "source_lang": "auto",
+            "target_lang": "Português do Brasil",
+            "bilingual": False,
+            "mobi_output_format": "epub",
+            "glossary": g,
+            "chapter_range": None,
+            "skip_non_narrative": False,
+            "editorial_ptbr": False,
+            "use_context": True,
+        }
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        with patch("translator_engine.requests.post", side_effect=fake_post):
+            worker = native_app.QARetranslateWorker(
+                input_path=src_epub,
+                output_path=out_epub,
+                settings=settings,
+                cache=self.cache,
+                problematic_segments=problematic,
+            )
+            worker.run()
+
+        # Pass 1 (batched) + Pass 2 (1-by-1 micro-retry for seg2 only) = 2 API calls
+        self.assertEqual(len(captured_calls), 2)
+        # Pass 1 must include QA correction instructions and NO prior-context header
+        self.assertIn("[QA CORRECTION MODE", captured_calls[0]["sys"])
+        self.assertIn("Awakening", captured_calls[0]["sys"])
+        self.assertIn("Journey", captured_calls[0]["sys"])
+        self.assertNotIn("[Contexto anterior imediato", captured_calls[0]["usr"])
+        # Pass 2 must be single-segment with previous rejected translation and exact issue
+        self.assertIn("[QA CORRECTION MODE", captured_calls[1]["sys"])
+        self.assertIn("Previous rejected translation", captured_calls[1]["sys"])
+        self.assertIn("Capítulo 2: Journey", captured_calls[1]["sys"])
+        self.assertEqual(captured_calls[1]["usr"], seg2)
+
+        # Verify cache results: glued punctuation fixed on seg1, seg2 fixed in Pass 2
+        self.assertEqual(self.cache.get(k1), "Capítulo 1: Despertar. Fim")
+        self.assertEqual(self.cache.get(k2), "Capítulo 2: Jornada")
+        self.assertEqual(check_segment(seg1, self.cache.get(k1) or "", glossary=g), [])
+        self.assertEqual(check_segment(seg2, self.cache.get(k2) or "", glossary=g), [])
+
+    def test_strip_pirate_watermarks_variants_and_epub_integration(self) -> None:
+        """strip_pirate_watermarks removes normal, homoglyph, and mixed watermarks while keeping valid EPUB XML and normal prose."""
+        from epub_processor import strip_pirate_watermarks
+
+        # Pure watermark paragraphs -> empty string
+        self.assertEqual(strip_pirate_watermarks("freewebnovel.com"), "")
+        self.assertEqual(strip_pirate_watermarks("… ƒгeeweɓn૦vel.com"), "")
+        self.assertEqual(strip_pirate_watermarks("freewebnovel.cσ๓"), "")
+        self.assertEqual(strip_pirate_watermarks("Foll𝑜w current novℯls on freewebnovel.com."), "")
+        self.assertEqual(strip_pirate_watermarks("Read latest chapters at novelfull.com for more."), "")
+
+        # Mixed paragraph: literary sentence preserved, trailing watermark removed
+        mixed = "Lumian abriu a porta devagar. Foll𝑜w current novℯls on freewebnovel.cσ๓"
+        cleaned_mixed = strip_pirate_watermarks(mixed)
+        self.assertEqual(cleaned_mixed, "Lumian abriu a porta devagar.")
+
+        # Generic prose mentioning 'webnovel' without site promo must NOT be stripped
+        normal_prose = "Ele costumava ler uma webnovel antes de dormir."
+        self.assertEqual(strip_pirate_watermarks(normal_prose), normal_prose)
+
+        # End-to-end EPUB with pure watermark <p> and mixed <p>
+        in_epub = os.path.join(self.tmpdir, "wm_src.epub")
+        out_clean = os.path.join(self.tmpdir, "wm_clean.epub")
+        out_keep = os.path.join(self.tmpdir, "wm_keep.epub")
+        create_sample_epub(in_epub)
+
+        # Inject watermark paragraphs into chap1.xhtml
+        with zipfile.ZipFile(in_epub, "r") as zin:
+            items = {n: zin.read(n) for n in zin.namelist()}
+        ch1_txt = items["OEBPS/chap1.xhtml"].decode("utf-8").replace(
+            "</body>",
+            "<p>… ƒгeeweɓn૦vel.com</p>"
+            "<p>Hello world. Read latest chapters at novelfull.com</p>"
+            "</body>",
+        )
+        items["OEBPS/chap1.xhtml"] = ch1_txt.encode("utf-8")
+        with zipfile.ZipFile(in_epub, "w") as zout:
+            for n, data in items.items():
+                ctype = zipfile.ZIP_STORED if n == "mimetype" else zipfile.ZIP_DEFLATED
+                zout.writestr(n, data, compress_type=ctype)
+
+        translate_epub(in_epub, out_clean, self.translator, strip_watermarks=True)
+        with zipfile.ZipFile(out_clean, "r") as zf:
+            ch1_xml = zf.read("OEBPS/chap1.xhtml").decode("utf-8")
+            soup = BeautifulSoup(ch1_xml, "xml")
+            full_text = soup.get_text(" ", strip=True)
+            self.assertNotIn("ƒгeeweɓn૦vel", full_text)
+            self.assertNotIn("novelfull", full_text.lower())
+            self.assertIn("Olá mundo.", full_text)
+
+        translate_epub(in_epub, out_keep, self.translator, strip_watermarks=False)
+        with zipfile.ZipFile(out_keep, "r") as zf:
+            full_keep = BeautifulSoup(zf.read("OEBPS/chap1.xhtml").decode("utf-8"), "xml").get_text(" ", strip=True)
+            self.assertIn("novelfull", full_keep.lower())
+
+    def test_auto_generate_book_glossary_runs_clean_glossary_entries(self) -> None:
+        """auto_generate_book_glossary cleans noise and keep/translate conflicts on both LLM and statistical fallback paths."""
+        from book_analyzer import AnalysisResult, TermOccurrence, auto_generate_book_glossary
+
+        in_epub = os.path.join(self.tmpdir, "gloss_auto.epub")
+        create_sample_epub(in_epub)
+
+        fake_analysis = AnalysisResult(
+            book_hash="fakehash",
+            total_segments=50,
+            top_terms=[
+                TermOccurrence(term="Hidden Blade", frequency=12, contexts=["Hidden Blade arrived."]),
+                TermOccurrence(term="Hidden", frequency=8, contexts=["Hidden behind trees."]),
+                TermOccurrence(term="Mirror", frequency=9, contexts=["Look in the Mirror."]),
+                TermOccurrence(term="Beyonders", frequency=15, contexts=["Beyonders gathered."]),
+                TermOccurrence(term="Lumian", frequency=20, contexts=["Lumian spoke."]),
+            ],
+        )
+        fake_llm_entries = [
+            GlossaryEntry(source="Hidden Blade", target="Hidden Blade", strategy="keep"),
+            GlossaryEntry(source="Hidden", target="Oculto", strategy="translate"),
+            GlossaryEntry(source="Mirror", target="Espelho", strategy="translate"),
+            GlossaryEntry(source="Beyonders", target="Beyonders", strategy="translate"),
+            GlossaryEntry(source="Lumian", target="Lumian", strategy="keep"),
+        ]
+        dummy_profile = ProviderProfile(
+            id="dummy_gloss",
+            name="Dummy",
+            base_url="https://api.example.com/v1",
+            model="m1",
+            cache_namespace="openai:dummy",
+        )
+
+        # Path 1: LLM classification cleaned before saving
+        with patch("book_analyzer.analyze_book", return_value=fake_analysis), \
+             patch("book_analyzer.classify_terms_with_llm", return_value=fake_llm_entries), \
+             patch("book_analyzer.save_book_glossary"):
+            g_llm = auto_generate_book_glossary(in_epub, book_hash="", profile=dummy_profile)
+        llm_sources = {e.source for e in g_llm.entries}
+        self.assertEqual(llm_sources, {"Hidden Blade", "Beyonders", "Lumian"})
+        self.assertEqual(next(e for e in g_llm.entries if e.source == "Beyonders").strategy, "keep")
+
+        # Path 2: Statistical fallback (no profile) also cleaned
+        with patch("book_analyzer.analyze_book", return_value=fake_analysis), \
+             patch("book_analyzer.save_book_glossary"):
+            g_stat = auto_generate_book_glossary(in_epub, book_hash="", profile=None)
+        stat_sources = {e.source for e in g_stat.entries}
+        self.assertNotIn("Mirror", stat_sources)
+        self.assertIn("Lumian", stat_sources)
+
+    def test_translation_worker_auto_qa_fix_corrects_and_rebuilds(self) -> None:
+        """TranslationWorker with auto_qa_fix=True detects QA issues, logs [Auto-QA], fixes them surgically, and rebuilds final EPUB."""
+        src_epub = os.path.join(self.tmpdir, "autoqa_src.epub")
+        out_epub = os.path.join(self.tmpdir, "autoqa_out.epub")
+        create_sample_epub(src_epub)
+
+        g = Glossary(entries=[
+            GlossaryEntry(source="Awakening", target="Despertar", strategy="translate"),
+        ])
+        profile = ProviderProfile(
+            id="autoqa_cloud",
+            name="AutoQA Cloud",
+            base_url="https://api.example.com/v1",
+            model="test-flash",
+            cache_namespace="openai:autoqa-test",
+            workers=1,
+            max_batch_chars=7000,
+            max_batch_items=25,
+            compact_format=True,
+        )
+
+        class FakeResp:
+            status_code = 200
+            headers: dict = {}
+
+            def __init__(self, content: str) -> None:
+                self._content = content
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return {
+                    "choices": [{"message": {"content": self._content}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+                }
+
+        def fake_post(url, headers=None, json=None, timeout=None, stream=False):
+            sys_prompt = json["messages"][0]["content"]
+            usr_prompt = json["messages"][1]["content"]
+            if "[QA CORRECTION MODE" in sys_prompt:
+                # Surgical Auto-QA pass fixes Awakening -> Despertar
+                lines = []
+                for line in usr_prompt.splitlines():
+                    if line.startswith("[["):
+                        lines.append(line.replace("Chapter 1: Awakening", "Capítulo 1: Despertar"))
+                return FakeResp("\n".join(lines) if lines else "Capítulo 1: Despertar")
+            # Initial pass deliberately leaves 'Awakening' untranslated
+            out_lines = []
+            for line in usr_prompt.splitlines():
+                if line.startswith("[["):
+                    out_lines.append(
+                        line.replace("Hello", "Olá")
+                        .replace("world", "mundo")
+                        .replace("Chapter", "Capítulo")
+                        .replace("Journey", "Jornada")
+                        .replace("A wise quote", "Uma citação sábia")
+                        .replace("preserved", "preservada")
+                        .replace("across lines.", "entre linhas.")
+                        .replace("this is", "este é")
+                        .replace("important", "importante")
+                        .replace("text.", "texto.")
+                    )
+            return FakeResp("\n".join(out_lines))
+
+        settings = {
+            "engine": "openai_compat",
+            "provider_profile": profile,
+            "source_lang": "auto",
+            "target_lang": "Português do Brasil",
+            "bilingual": False,
+            "mobi_output_format": "epub",
+            "glossary": g,
+            "quick_glossary": "",
+            "auto_glossary": False,
+            "chapter_range": None,
+            "skip_non_narrative": False,
+            "editorial_ptbr": False,
+            "use_context": False,
+            "strip_watermarks": True,
+            "auto_qa_fix": True,
+        }
+
+        logs: list[str] = []
+        finished_paths: list[str] = []
+        tmp_jobs_db = os.path.join(self.tmpdir, "jobs.db")
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        with patch("translator_engine.requests.post", side_effect=fake_post), \
+             patch("ui.workers.JobStore", side_effect=lambda *a, **kw: JobStore(tmp_jobs_db)):
+            worker = native_app.TranslationWorker(src_epub, out_epub, settings, self.cache)
+            worker.log_added.connect(logs.append)
+            worker.finished_ok.connect(finished_paths.append)
+            worker.run()
+
+        self.assertEqual(len(finished_paths), 1)
+        self.assertTrue(any("[Auto-QA] Corrigindo automaticamente" in m for m in logs), f"Logs: {logs}")
+        with zipfile.ZipFile(out_epub, "r") as zf:
+            ch1_text = BeautifulSoup(zf.read("OEBPS/chap1.xhtml").decode("utf-8"), "xml").get_text(" ", strip=True)
+            self.assertIn("Capítulo 1: Despertar", ch1_text)
+
+    def test_cache_no_double_write_and_speed_optimizations(self) -> None:
+        """BaseTranslator avoids double set_many writes and recomputing fingerprint_for; JobStore batches status updates; profiles/engines expose tuned defaults."""
+        from providers import DEFAULT_PROFILES
+
+        # 1. Verify no duplicate set_many writes when _translate_uncached invokes on_batch_translated
+        set_many_calls: list[list[tuple]] = []
+        orig_set_many = self.cache.set_many
+
+        def spy_set_many(rows):
+            set_many_calls.append(list(rows))
+            return orig_set_many(rows)
+
+        g = Glossary(entries=[GlossaryEntry(source="Hello", target="Olá", strategy="translate")])
+        tr = MockTranslator(target_lang="Português do Brasil", glossary=g, cache=self.cache)
+        fp_calls = 0
+        orig_fp = tr.glossary_obj.fingerprint_for
+
+        def spy_fp(text: str) -> str:
+            nonlocal fp_calls
+            fp_calls += 1
+            return orig_fp(text)
+
+        with patch.object(self.cache, "set_many", side_effect=spy_set_many), \
+             patch.object(tr.glossary_obj, "fingerprint_for", side_effect=spy_fp):
+            out = tr.translate_batch(["Hello world", "Chapter one", "Hello world"])
+
+        self.assertEqual(len(out), 3)
+        # Only 1 set_many call (from on_batch_translated), NOT a second duplicate write in remaining_rows
+        self.assertEqual(len(set_many_calls), 1)
+        self.assertEqual(len(set_many_calls[0]), 2)
+        # fingerprint_for computed once per unique core (2 unique cores), not 3x per segment
+        self.assertEqual(fp_calls, 2)
+
+        # 2. Verify Glossary.relevant_for_batch single-pass matching
+        g_multi = Glossary(entries=[
+            GlossaryEntry(source="Lumian", target="Lumian", strategy="keep"),
+            GlossaryEntry(source="Trier", target="Trier", strategy="keep"),
+            GlossaryEntry(source="UnusedTerm", target="TermoNaoUsado", strategy="translate"),
+        ])
+        matched = g_multi.relevant_for_batch(["Lumian walked through the fog.", "Trier was quiet."])
+        self.assertEqual({e.source for e in matched}, {"Lumian", "Trier"})
+
+        # 3. Verify tuned provider defaults
+        by_id = {p.id: p for p in DEFAULT_PROFILES}
+        self.assertEqual(by_id["gemini_flash"].workers, 3)
+        self.assertEqual(by_id["gemini_flash"].max_batch_items, 25)
+        self.assertEqual(by_id["gemini_flash"].max_batch_chars, 7000)
+        self.assertEqual(by_id["gemini_flash_lite"].workers, 3)
+        self.assertEqual(by_id["groq"].workers, 3)
+        self.assertEqual(by_id["openrouter"].workers, 4)
+
+        # 4. Verify preferred_group_size on GoogleBatchTranslator, HybridTranslator, OpenAICompatibleTranslator
+        gt = GoogleBatchTranslator(cache=self.cache)
+        self.assertGreaterEqual(gt.preferred_group_size, 128)
+        oa = OpenAICompatibleTranslator(
+            base_url="https://api.example.com/v1",
+            model="m1",
+            workers=3,
+            max_batch_items=25,
+            cache=self.cache,
+        )
+        self.assertEqual(oa.preferred_group_size, 75)
+        hyb = HybridTranslator(reviewer_profile=by_id["gemini_flash"], cache=self.cache)
+        self.assertGreaterEqual(hyb.preferred_group_size, 64)
+
+        # 5. Verify JobStore.set_chapters_status_batch
+        js = JobStore(os.path.join(self.tmpdir, "batch_jobs.db"))
+        try:
+            jid = js.create_or_resume_job("h1", "book.epub", "out.epub", "google", "default", "en", "pt-BR", 3)
+            for idx in range(3):
+                js.init_unit(jid, idx, f"Cap {idx + 1}", "epub", ["hello"], [f"k{idx}"])
+            js.set_chapters_status_batch(jid, [(0, "skipped", 0), (1, "translating", None), (2, "done", 12)])
+            chs = {c["chapter"]: c for c in js.get_chapters(jid)}
+            self.assertEqual(chs[0]["status"], "skipped")
+            self.assertEqual(chs[1]["status"], "translating")
+            self.assertEqual(chs[2]["status"], "done")
+            self.assertEqual(chs[2]["done_segments"], 12)
+        finally:
+            js.close()
+
+    def test_ui_presets_persistence_collapsible_advanced_and_responsiveness_680_720(self) -> None:
+        """1-click presets, settings.json persistence, collapsible advanced panel, reader/QA controls, and 0 overflow at 680px & 720px."""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from ui.dialogs import QAInspectionDialog
+
+        app = QApplication.instance() or QApplication([])
+        settings_file = os.path.join(self.tmpdir, "settings.json")
+        fake_cfg: dict = {}
+
+        def fake_load_settings():
+            return dict(fake_cfg)
+
+        def fake_save_settings(updates):
+            fake_cfg.update(updates)
+            return dict(fake_cfg)
+
+        with patch.object(native_app, "load_settings", side_effect=fake_load_settings), \
+             patch.object(native_app, "save_settings", side_effect=fake_save_settings), \
+             patch.object(native_app.MainWindow, "refresh_status", lambda self: None):
+            win = native_app.MainWindow()
+            try:
+                # Defaults: best-version checkboxes ON, advanced & ollama pull collapsed
+                self.assertTrue(win.editorial_chk.isChecked())
+                self.assertTrue(win.auto_glossary_chk.isChecked())
+                self.assertTrue(win.chk_skip_non_narrative.isChecked())
+                self.assertTrue(win.strip_watermarks_chk.isChecked())
+                self.assertTrue(win.auto_qa_chk.isChecked())
+                self.assertFalse(win.btn_toggle_advanced.isChecked())
+                self.assertTrue(win.advanced_panel.isHidden())
+                self.assertTrue(win.ollama_pull_panel.isHidden())
+
+                # 1-Click Presets switch engine, update summary, and persist settings
+                win.btn_preset_cloud.click()
+                app.processEvents()
+                self.assertEqual(win.engine_combo.currentData(), "openai_compat")
+                self.assertTrue(win.btn_preset_cloud.isChecked())
+                self.assertIn("Editorial PT-BR", win.lbl_preset_summary.text())
+                self.assertIn("Sem Watermarks", win.lbl_preset_summary.text())
+                self.assertIn("Auto-QA", win.lbl_preset_summary.text())
+                self.assertEqual(fake_cfg.get("engine"), "openai_compat")
+                self.assertTrue(fake_cfg.get("strip_watermarks"))
+                self.assertTrue(fake_cfg.get("auto_qa_fix"))
+
+                win.btn_preset_hybrid.click()
+                app.processEvents()
+                self.assertEqual(win.engine_combo.currentData(), "hybrid")
+                self.assertEqual(fake_cfg.get("engine"), "hybrid")
+
+                win.btn_preset_local.click()
+                app.processEvents()
+                self.assertEqual(win.engine_combo.currentData(), "local_llm")
+                self.assertEqual(fake_cfg.get("engine"), "local_llm")
+
+                win.btn_preset_google.click()
+                app.processEvents()
+                self.assertEqual(win.engine_combo.currentData(), "google")
+                self.assertEqual(fake_cfg.get("engine"), "google")
+
+                # Switch back to cloud + uncheck auto_qa_fix to test persistence on reopen
+                win.btn_preset_cloud.click()
+                win.auto_qa_chk.setChecked(False)
+                app.processEvents()
+                self.assertEqual(fake_cfg.get("engine"), "openai_compat")
+                self.assertFalse(fake_cfg.get("auto_qa_fix"))
+
+                # Responsiveness at 680px and 720px (collapsed and expanded, google & cloud)
+                for width in (680, 720):
+                    win.resize(width, 760)
+                    win.show()
+                    for expanded in (False, True):
+                        win.btn_toggle_advanced.setChecked(expanded)
+                        for eng in ("google", "openai_compat"):
+                            idx = win.engine_combo.findData(eng)
+                            win.engine_combo.setCurrentIndex(idx)
+                            app.processEvents()
+                            app.processEvents()
+                            self.assertEqual(
+                                win.main_scroll.horizontalScrollBar().maximum(),
+                                0,
+                                f"Horizontal overflow at width={width}, expanded={expanded}, engine={eng}",
+                            )
+
+                # Reader font zoom controls
+                orig_font = win._reader_font_size
+                win.btn_reader_font_inc.click()
+                self.assertGreater(win._reader_font_size, orig_font)
+                win.btn_reader_font_dec.click()
+                self.assertEqual(win._reader_font_size, orig_font)
+            finally:
+                win.close()
+
+            # Reopen MainWindow and verify persisted engine & checkbox state restored
+            win2 = native_app.MainWindow()
+            try:
+                self.assertEqual(win2.engine_combo.currentData(), "openai_compat")
+                self.assertTrue(win2.btn_preset_cloud.isChecked())
+                self.assertFalse(win2.auto_qa_chk.isChecked())
+            finally:
+                win2.close()
+
+        # Verify QAInspectionDialog summary & quick filter
+        probs = [
+            {"chapter": 1, "cache_key": "k1", "src": "Hello world", "dst": "Hello world", "issues": ["Texto idêntico ao original"]},
+            {"chapter": 2, "cache_key": "k2", "src": "Lumian left", "dst": "Lumi saiu", "issues": ["Termo keep ausente: 'Lumian'"]},
+        ]
+        dlg = QAInspectionDialog(probs, {1: "Cap. 1", 2: "Cap. 2"}, self.cache)
+        try:
+            self.assertIn("Texto idêntico ao original", dlg.lbl_issue_summary.text())
+            self.assertEqual(dlg.lbl_filter_count.text(), "2/2")
+            dlg.filter_edit.setText("Lumian")
+            app.processEvents()
+            self.assertEqual(dlg.lbl_filter_count.text(), "1/2")
+            self.assertTrue(dlg.table.isRowHidden(0))
+            self.assertFalse(dlg.table.isRowHidden(1))
+        finally:
+            dlg.close()
+
+    def test_qa_approve_selected_marks_manual_and_get_manual_keys(self) -> None:
+        """QAInspectionDialog._approve_selected marks rows manual=1 in cache and TranslationCache.get_manual_keys returns them."""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from ui.dialogs import QAInspectionDialog
+
+        app = QApplication.instance() or QApplication([])
+        self.cache.set("k_auto", "Src auto", "Dst auto", manual=0)
+        self.cache.set("k_man", "Src man", "Dst man", manual=0)
+        self.assertEqual(self.cache.get_manual_keys(["k_auto", "k_man"]), set())
+
+        probs = [
+            {"chapter": 0, "cache_key": "k_auto", "src": "Src auto", "dst": "Dst auto", "issues": ["Alerta A"]},
+            {"chapter": 1, "cache_key": "k_man", "src": "Src man", "dst": "Dst man", "issues": ["Alerta B"]},
+        ]
+        dlg = QAInspectionDialog(probs, {0: "Cap. 1", 1: "Cap. 2"}, self.cache)
+        try:
+            # Uncheck first row, approve only second row
+            dlg.table.item(0, 0).setCheckState(Qt.CheckState.Unchecked)
+            dlg.btn_approve_selected.click()
+            app.processEvents()
+            self.assertEqual(dlg.manual_edits_count, 1)
+            self.assertEqual(dlg.table.item(1, 0).checkState(), Qt.CheckState.Unchecked)
+            self.assertIn("Aprovado manualmente", dlg.table.item(1, 2).text())
+            self.assertEqual(self.cache.get_manual_keys(["k_auto", "k_man"]), {"k_man"})
+        finally:
+            dlg.close()
+
+    def test_openai_429_triggers_adaptive_cooldown(self) -> None:
+        """OpenAICompatibleTranslator records 429 cooldown timestamp and recovers cleanly on retry."""
+        tr = OpenAICompatibleTranslator(
+            base_url="https://api.example.com/v1",
+            model="test-flash",
+            workers=3,
+            cache=self.cache,
+        )
+        self.assertEqual(tr._last_429_ts, 0.0)
+        calls = [0]
+
+        class FakeResp:
+            def __init__(self, status_code: int, content: str = "") -> None:
+                self.status_code = status_code
+                self._content = content
+                self.headers = {"Retry-After": "0.01"} if status_code == 429 else {}
+                self.text = ""
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return {
+                    "choices": [{"message": {"content": self._content}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+                }
+
+        def fake_post(url, headers=None, json=None, timeout=None, stream=False):
+            calls[0] += 1
+            if calls[0] == 1:
+                return FakeResp(429)
+            return FakeResp(200, '<seg id="0">Texto traduzido após 429.</seg>')
+
+        with patch("translator_engine.requests.post", side_effect=fake_post), patch("time.sleep"):
+            out = tr.translate_batch(["Text after rate limit."])
+
+        self.assertEqual(out, ["Texto traduzido após 429."])
+        self.assertGreater(tr._last_429_ts, 0.0)
+        self.assertEqual(calls[0], 2)
+
+    def test_v22_version_badge_and_contextual_mobi_visibility(self) -> None:
+        """MainWindow displays v2.2 badge and shows MOBI output selector only for .mobi/.azw3 files."""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        import native_app
+
+        app = QApplication.instance() or QApplication([])
+        epub_path = os.path.join(self.tmpdir, "ctx_test.epub")
+        mobi_path = os.path.join(self.tmpdir, "ctx_test.mobi")
+        create_sample_epub(epub_path)
+        with open(mobi_path, "wb") as f:
+            f.write(b"fake-mobi")
+
+        with patch.object(native_app, "load_settings", return_value={"output_dir": self.tmpdir}), \
+             patch.object(native_app, "save_settings", lambda _u: None), \
+             patch.object(native_app.MainWindow, "refresh_status", lambda self: None):
+            win = native_app.MainWindow()
+            try:
+                self.assertEqual(win.version_badge.text(), "v2.2")
+                self.assertTrue(win.mobi_combo.isHidden())
+                win._set_input_file(epub_path)
+                self.assertTrue(win.mobi_combo.isHidden())
+                win._set_input_file(mobi_path)
+                self.assertFalse(win.mobi_combo.isHidden())
+            finally:
+                win.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

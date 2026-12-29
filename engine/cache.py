@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import sqlite3
 import sys
 import threading
 import time
 from typing import Callable, Optional
+import unicodedata
 
 from app_paths import get_cache_path, get_log_path
 
@@ -57,6 +59,65 @@ def _log_event(message: str) -> None:
             pass
 
 
+_IGNORABLE_WATERMARK_RE = re.compile(
+    r"(freewe[bɓ]novel|novelfull|webnovel|readlightnovel|wuxiaworld)",
+    re.IGNORECASE,
+)
+
+_HOMOGLYPH_MAP = str.maketrans({
+    "ƒ": "f", "ſ": "f",
+    "г": "r", "ɾ": "r", "ŕ": "r", "ř": "r", "ʀ": "r",
+    "ē": "e", "ё": "e", "е": "e", "ℯ": "e", "є": "e", "э": "e",
+    "ɓ": "b", "Ь": "b", "ь": "b", "в": "b",
+    "૦": "o", "σ": "o", "ѳ": "o", "ο": "o", "о": "o", "0": "o", "ø": "o",
+    "ѵ": "v", "ν": "v",
+    "ɭ": "l", "1": "l", "ı": "i", "і": "i", "ι": "i",
+    "๓": "m", "м": "m",
+    "α": "a", "а": "a",
+    "с": "c", "ϲ": "c",
+    "η": "n", "п": "n", "и": "n",
+    "τ": "t", "т": "t",
+    "ω": "w", "ш": "w",
+})
+
+_FOREIGN_PROPER_PARTICLES = frozenset({
+    "de", "da", "do", "dos", "das", "del", "della", "di",
+    "du", "des", "la", "le", "les", "l", "d", "et", "en",
+    "au", "aux", "sur", "sous", "von", "van", "der", "den",
+})
+
+
+def _normalize_homoglyphs(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text or "")
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return stripped.lower().translate(_HOMOGLYPH_MAP)
+
+
+def is_ignorable_identical(text: str) -> bool:
+    """Return True for onomatopoeia repetitions, pirate-site watermarks, or foreign proper-noun addresses."""
+    clean = (text or "").strip()
+    if not clean:
+        return True
+    if (
+        _IGNORABLE_WATERMARK_RE.search(clean)
+        or _IGNORABLE_WATERMARK_RE.search(_normalize_homoglyphs(clean))
+        or any(0x1D400 <= ord(ch) <= 0x1D7FF for ch in clean)
+    ):
+        return True
+    words = re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ]+", clean)
+    if len(clean) <= 45 and words and len({w.lower() for w in words}) <= 2:
+        return True
+    if len(clean) <= 90 and 2 <= len(words) <= 10:
+        has_foreign_particle = any(w.lower() in _FOREIGN_PROPER_PARTICLES for w in words)
+        all_proper_or_particle = all(
+            w[0].isupper() or w.lower() in _FOREIGN_PROPER_PARTICLES for w in words
+        )
+        cap_count = sum(1 for w in words if w[0].isupper())
+        if has_foreign_particle and all_proper_or_particle and cap_count * 2 >= len(words):
+            return True
+    return False
+
+
 def _should_cache(core: str, translated_core: str) -> bool:
     """Avoid caching untranslated fallback strings after network errors/429s."""
     src = (core or "").strip()
@@ -65,8 +126,12 @@ def _should_cache(core: str, translated_core: str) -> bool:
         return False
     if dst != src:
         return True
-    # Short proper nouns, titles, and sound effects are legitimately identical across languages.
-    return len(src) <= 15 or (len(src) <= 30 and len(src.split()) <= 3)
+    # Short proper nouns, titles, sound effects, watermarks, and foreign addresses are legitimately identical.
+    return (
+        len(src) <= 15
+        or (len(src) <= 30 and len(src.split()) <= 3)
+        or is_ignorable_identical(src)
+    )
 
 
 class TranslationCancelled(Exception):
@@ -83,6 +148,9 @@ class TranslationCache:
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA cache_size=-32000")
+            self._conn.execute("PRAGMA temp_store=MEMORY")
+            self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS translations (
@@ -136,6 +204,24 @@ class TranslationCache:
                 for k, v in cur.fetchall():
                     found[k] = v
         return found
+
+    def get_manual_keys(self, cache_keys: list[str]) -> set[str]:
+        """Return subset of cache_keys that have been manually edited or approved (manual = 1)."""
+        if not cache_keys:
+            return set()
+        unique_keys = list(dict.fromkeys(k for k in cache_keys if k))
+        manual: set[str] = set()
+        with self._lock:
+            for i in range(0, len(unique_keys), 900):
+                chunk = unique_keys[i : i + 900]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"SELECT cache_key FROM translations WHERE cache_key IN ({placeholders}) AND manual = 1",
+                    chunk,
+                )
+                for row in cur.fetchall():
+                    manual.add(row[0])
+        return manual
 
     def set(self, cache_key: str, source_text: str, translated_text: str, manual: int = 0) -> None:
         with self._lock:

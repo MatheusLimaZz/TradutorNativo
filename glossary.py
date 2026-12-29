@@ -42,6 +42,8 @@ class Glossary:
     _compiled_entries: list[tuple[str, Optional[re.Pattern], GlossaryEntry]] = field(
         default_factory=list, init=False, repr=False, compare=False
     )
+    _rules_sig: Any = field(default=None, init=False, repr=False, compare=False)
+    _rules_fp_part: str = field(default="", init=False, repr=False, compare=False)
 
     def is_empty(self) -> bool:
         return not self.entries and not self.global_rules
@@ -88,17 +90,32 @@ class Glossary:
         return matched
 
     def relevant_for_batch(self, texts: list[str]) -> list[GlossaryEntry]:
-        """Return unique entries that appear in any of the given texts."""
+        """Return unique entries that appear in any of the given texts in a single pass."""
         if not texts or not self.entries:
             return []
+        joined = "\n".join(t for t in texts if t)
+        if not joined:
+            return []
+        joined_low = joined.lower()
         seen_sources: set[str] = set()
         unique_matches: list[GlossaryEntry] = []
-        for t in texts:
-            for e in self.relevant_for(t):
-                if e.source.lower() not in seen_sources:
-                    seen_sources.add(e.source.lower())
-                    unique_matches.append(e)
+        for src_low, cre, entry in self._get_compiled_entries():
+            if src_low in seen_sources or src_low not in joined_low:
+                continue
+            if cre is None or cre.search(joined):
+                seen_sources.add(src_low)
+                unique_matches.append(entry)
         return unique_matches
+
+    def _get_rules_fp_part(self) -> str:
+        if not self.global_rules:
+            return ""
+        sig = tuple(self.global_rules)
+        if self._rules_sig != sig:
+            clean_rules = sorted(r.strip() for r in self.global_rules if r.strip())
+            self._rules_fp_part = ("RULES:" + ";".join(clean_rules)) if clean_rules else ""
+            self._rules_sig = sig
+        return self._rules_fp_part
 
     def fingerprint_for(self, text: str) -> str:
         """Stable hash of global rules and entries relevant to this text."""
@@ -107,9 +124,9 @@ class Glossary:
             return ""
 
         parts: list[str] = []
-        if self.global_rules:
-            clean_rules = sorted(r.strip() for r in self.global_rules if r.strip())
-            parts.append("RULES:" + ";".join(clean_rules))
+        rules_part = self._get_rules_fp_part()
+        if rules_part:
+            parts.append(rules_part)
 
         if relevant:
             sorted_terms = sorted(
